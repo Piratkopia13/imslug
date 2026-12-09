@@ -86,6 +86,13 @@ set(IMSLUG_IMGUI_DIR "" CACHE PATH
 set(IMSLUG_IMGUI_TAG "v1.92.9b" CACHE STRING
     "Dear ImGui release tag fetched with FetchContent")
 
+# Dear ImGui versions the shared-build adapter is verified against. The
+# standalone build fetches IMSLUG_IMGUI_TAG; a headers-only consumer such as
+# dear-imgui-sys may vendor a different commit whose IMGUI_VERSION reports one
+# of these values. Keep this list in sync with the adapter's
+# IMGUI_VERSION_NUM branches and docs/INTEGRATION.md when adding a release.
+set(IMSLUG_IMGUI_VERIFIED_VERSIONS "1.92.9b;1.93.1 WIP")
+
 set(IMSLUG_GLFW_DIR "" CACHE PATH
     "Use an existing GLFW checkout instead of fetching it (-DIMSLUG_GLFW_DIR=...)")
 set(IMSLUG_GLFW_TAG "3.4" CACHE STRING

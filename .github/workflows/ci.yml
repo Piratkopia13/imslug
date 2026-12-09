@@ -79,7 +79,7 @@ jobs:
     name: Linux (GCC/Clang)
     if: github.event_name != 'schedule'
     timeout-minutes: 45
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -110,7 +110,7 @@ jobs:
     name: Linux golden images (lavapipe)
     if: github.event_name != 'schedule'
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -148,7 +148,7 @@ jobs:
     name: Header-only Dear ImGui (bindings build)
     if: github.event_name != 'schedule'
     timeout-minutes: 45
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -190,7 +190,7 @@ jobs:
     name: No-parser build (packed .imslug assets only)
     if: github.event_name != 'schedule'
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -225,7 +225,7 @@ jobs:
     name: Clean-project FetchContent build (Linux)
     if: github.event_name != 'schedule'
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -250,7 +250,7 @@ jobs:
     name: Linux benchmark report (informational)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 45
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -285,7 +285,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     continue-on-error: true
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
