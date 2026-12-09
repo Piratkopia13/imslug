@@ -35,7 +35,13 @@ fork), targets ImGui ≥ 1.92.8. **Read this file first and keep it accurate.**
 * Rust integration landed (unreleased): standalone Vulkan C API +
   `imslug_set_render_io`, font-loader interop, headers-only CMake mode, and the
   sibling `../imslug-rs` crate with its `dear-imgui-rs`/`dear-imgui-ash` bridge
-  and headless parity suite. `rusty-sail` migration stays owner-owned.
+  and headless parity suite. `imslug-rs` tracks the latest `dear-imgui` 0.23
+  (Dear ImGui 1.93.1) while the standalone build keeps 1.92.9b; the adapter
+  selects the `ImFontLoader` shape from `IMGUI_VERSION_NUM`.
+* Non-ImGui core text API landed: `imslug_core.h` (standalone font creation,
+  metrics and glyph instances) reuses the same font/glyph/pool pipeline with no
+  ImGui context or draw data. The `rusty-sail` engine migration is currently
+  paused pending its renderer-threading decision; the core API is ready for it.
 * Three GPU backends are landed in v0.1.0: Vulkan (`backends/imslug_impl_vulkan.*`),
   WebGPU (`backends/imslug_impl_webgpu.*`, `shaders/wgsl/`, `scripts/build_web.*`,
   `scripts/web_smoke.*`; deployed to GitHub Pages via `.github/workflows/pages.yml`),

@@ -9,11 +9,13 @@ policy and the binding status.
 Status: the C API and the C example are complete and CI-gated. The standalone
 Vulkan core has a C mirror (`imslug_vulkan_*`) plus a renderer-agnostic
 `imslug_set_render_io` hook, so non-C++ renderers can drive the Slug pipeline
-without the stock ImGui Vulkan backend. The Rust wrapper crate (`imslug-rs`, a
+without the stock ImGui Vulkan backend. `imslug_core.h` adds a non-ImGui core
+text API (standalone fonts, metrics and glyph instances) for renderers that do
+not go through ImGui draw data at all. The Rust wrapper crate (`imslug-rs`, a
 sibling local repository) builds on that with a safe `dear-imgui-rs` +
-`dear-imgui-ash` integration and a headless visual-parity suite. The legacy
-`imgui-rs` 0.12 / `imgui-rs-vulkan-renderer` path remains unsupported because
-it is pinned to Dear ImGui 1.89 — see
+`dear-imgui-ash` integration, safe core-text wrappers and a headless
+visual-parity suite. The legacy `imgui-rs` 0.12 / `imgui-rs-vulkan-renderer`
+path remains unsupported because it is pinned to Dear ImGui 1.89 — see
 [the Rust integration status](#dear-imgui-rs--dear-imgui-ash-status). The
 `.imslug` packed-asset loader is auto-detected by content in the same
 font-add entry points and comes with two additive C entries —
@@ -26,6 +28,8 @@ is documented in `docs/PACKED_FORMAT.md`.
 |---|---|
 | `imslug_c.h` | The C API: core mirror + Vulkan and OpenGL entry points (C11-clean, no `imgui.h`). |
 | `imslug_c.cpp` | Core mirror implementation (int↔bool config translation, statistics copy). |
+| `imslug_core.h` | Non-ImGui core text API: standalone fonts, metrics, glyph instances (C11/C++11, no `imgui.h`). |
+| `imslug_core.cpp` | Core text implementation over the internal font/glyph/pool API. |
 | `backends/imslug_c_vulkan.cpp` | Vulkan C entry points (lives in `backends/`: the core stays backend-independent). |
 | `backends/imslug_c_opengl3.cpp` | OpenGL 3.2+ / OpenGL ES 3.0+ C entry points (lives in `backends/`). |
 | `example/c/` | Pure-C11 example: CPU smoke always, headless Vulkan frame with `--vulkan`. |
@@ -85,6 +89,43 @@ integration does).
   live ImGui context (create it first); the Vulkan module additionally
   requires the stock renderer backend to be initialized (it sets
   `ImGuiBackendFlags_RendererHasTextures`, which the pre-pass requires).
+
+## Non-ImGui core text (`imslug_core.h`)
+
+The core header is the dependency-free path for renderers that own their text
+layout: it does not include `imgui.h` and never needs an ImGui context or
+`ImDrawData`. It reuses the same font parser, glyph records, curve/band pools
+and frozen glyph-instance layout as the ImGui path.
+
+```c
+imslug_core_init(imslug_core_config_default());
+
+imslug_core_font* font = imslug_core_create_font_from_file_ttf("fonts/Inter.ttf", 0);
+imslug_core_glyph_metrics metrics;
+imslug_core_get_glyph_metrics(font, 'A', 18.0f, &metrics);
+
+imslug_glyph_instance instances[16];
+int count = imslug_core_build_glyph_instances(font, 'A', pen_x, pen_y, 18.0f,
+                                              1, 1, 1, 1, instances, 16);
+
+/* GPU side, once: imslug_vulkan_init(&vk) (or imslug_opengl3_init). */
+imslug_vulkan_upload_pools(cmd, imslug_core_get_pools(), frame_index);
+imslug_glyph_instance* out = imslug_vulkan_reserve_instances((uint32_t)count, &first);
+memcpy(out, instances, count * sizeof(instances[0]));
+imslug_vulkan_draw(cmd, &draw_info /* FrameIndex, FirstInstance, InstanceCount, ... */);
+```
+
+`imslug_core_init` is idempotent and shares the core state with
+`imslug_init`, so an app that uses both the ImGui path and the core path can
+initialize once, in either order (the first configuration wins). A repeated
+`imslug_init` keeps its historical reinitialize behavior; call
+`imslug_shutdown` first when changing a configuration established by
+`imslug_core_init`. Fonts created by `imslug_core_create_font_from_*` are
+standalone and must be released with `imslug_core_destroy_font`; they are not
+owned by an ImGui atlas. The
+`imslug_core_build_glyph_instances` placement is an axis-aligned
+scale+translate (no rotation), matching the Slug shader; color glyphs emit one
+instance per layer when `EnableColorFonts` is set.
 
 ## Minimal C integration
 
@@ -345,9 +386,9 @@ The Vulkan suite skips cleanly (`[skip]`) when no device exists;
 
 ## `dear-imgui-rs` / `dear-imgui-ash` status
 
-**Decision: `dear-imgui-rs` 0.20 + `dear-imgui-ash` 0.20 is the supported
-Rust path** (Dear ImGui v1.92.9b docking, matching imslug's pinned ABI). The
-three old blockers are resolved:
+**Decision: `dear-imgui-rs` 0.23 + `dear-imgui-ash` 0.23 is the supported
+Rust path** (Dear ImGui v1.93.1 WIP docking; the adapter also compiles against
+the standalone pin v1.92.9b). The three old blockers are resolved:
 
 1. **Renderer-agnostic draw hook.** `imslug_set_render_io` registers a custom
    `ImSlugRenderIO` with user data; the standalone `imslug_vulkan_*` mirror
@@ -363,6 +404,12 @@ three old blockers are resolved:
    `DrawCmd::RawCallback` and `DrawCmd::ResetRenderState` in command order and
    publishes the dynamic viewport matching `DisplaySize * FramebufferScale`.
    `SlugAshBridge` runs the pre-pass between `prepare_frame` and `cmd_draw`.
+
+Dear ImGui 1.93 changed the `ImFontLoader` shape: `FontSrcGetGlyphIndexFromCodepoint`
+is now required and `FontSrcContainsGlyph` / `FontBakedLoadGlyph` take an `int`
+glyph index instead of a codepoint. The adapter selects the 1.92 or 1.93 shape
+from `IMGUI_VERSION_NUM`; the synthetic ellipsis uses a tagged sentinel index on
+1.93.
 
 Known limits: one RenderIO per process (last registration wins); the bridge is
 single-threaded and synchronous (`FrameSnapshot`/detached rendering rejects raw

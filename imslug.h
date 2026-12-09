@@ -113,11 +113,26 @@ namespace ImSlug
         bool EnableColorFonts = true;
     };
 
+    // Creates the pools, the glyph registry and the per-frame arena without
+    // requiring an ImGui context. No ImGui draw data or backend registration is
+    // involved: the caller drives the font/glyph core directly (imslug_core.h
+    // is the C mirror). Idempotent: once initialized, later calls are no-ops
+    // and the first configuration wins, so the ImGui-facing Init() below can
+    // share the same state. Returns false only when allocation fails.
+    IMSLUG_API bool InitCore(const Config& config = Config());
+
+    // True after InitCore/Init succeeded and before Shutdown.
+    IMSLUG_API bool IsInitialized();
+
     // Creates the pools, the glyph registry and the per-frame arena. Requires a
     // live ImGui context (create it before this call); fonts are registered
     // afterwards with AddFontFrom* above, and the stock renderer backend must
     // already be initialized (it sets ImGuiBackendFlags_RendererHasTextures,
     // which imslug requires). Returns false when it cannot work on this context.
+    // Calls InitCore, so calling either entry point first is safe. A repeated
+    // Init() reinitializes with the new configuration (the historical behavior);
+    // call Shutdown() first when changing a configuration that was established
+    // by InitCore().
     IMSLUG_API bool Init(const Config& config = Config());
 
     // Idempotent. Invalidates ImSlug fonts: their ImFont objects stay owned by

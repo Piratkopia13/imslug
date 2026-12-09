@@ -272,6 +272,8 @@ set(IMSLUG_CORE_SOURCES
     imslug.h
     imslug_c.cpp
     imslug_c.h
+    imslug_core.cpp
+    imslug_core.h
     imslug_internal.h
     imslug_font.h
     imslug_font.cpp

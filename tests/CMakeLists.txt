@@ -56,6 +56,15 @@ if(IMSLUG_TTF_PARSER)
         IMSLUG_TEST_FONT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fonts"
         $<$<CXX_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)
     add_test(NAME imslug_c_api COMMAND imslug_tests_c_api)
+
+    add_executable(imslug_tests_core_api test_core_api.cpp test_util.h)
+    target_link_libraries(imslug_tests_core_api PRIVATE imslug)
+    set_target_properties(imslug_tests_core_api PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    imslug_target_defaults(imslug_tests_core_api)
+    target_compile_definitions(imslug_tests_core_api PRIVATE
+        IMSLUG_TEST_FONT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fonts"
+        $<$<CXX_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)
+    add_test(NAME imslug_core_api COMMAND imslug_tests_core_api)
 endif()
 
 # ---------------------------------------------------------------------------

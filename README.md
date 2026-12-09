@@ -209,10 +209,11 @@ fonts, perf scene) remain visible. Debug overlay toggles are F1/F2/F3 and
 C and Rust consumers use the `extern "C"` mirror (`imslug_c.h`) instead of the
 C++ API; `example/c/` is a pure-C11 example (CPU smoke, plus headless Vulkan
 frames with `--vulkan` or `--vulkan-standalone`) and `imslug-rs` is a sibling
-wrapper crate with a `dear-imgui-rs`/`dear-imgui-ash` bridge and a headless
-parity suite. Conventions,
-ownership rules and the binding status live in
-[`docs/BINDINGS.md`](docs/BINDINGS.md).
+wrapper crate with a `dear-imgui-rs`/`dear-imgui-ash` bridge, a non-ImGui
+`imslug::text` core API and a headless parity suite. `imslug_core.h` is the
+dependency-free core text surface (standalone fonts, metrics, glyph instances)
+for renderers that do not use ImGui draw data. Conventions, ownership rules and
+the binding status live in [`docs/BINDINGS.md`](docs/BINDINGS.md).
 
 Design notes, the measured performance numbers and the debug-overlay /
 small-size policy live in [`docs/DESIGN.md`](docs/DESIGN.md); the common

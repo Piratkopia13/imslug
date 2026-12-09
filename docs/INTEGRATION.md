@@ -418,12 +418,12 @@ igDestroyContext(NULL);
 ## 15. Rust (`imslug-rs`) — `dear-imgui-rs` + `dear-imgui-ash`
 
 The sibling crate (`../imslug-rs`) is the supported Rust integration. Pin
-`dear-imgui-rs` / `dear-imgui-sys` / `dear-imgui-ash` at `0.20.0` (Dear ImGui
-`v1.92.9b`; `dear-imgui-sys` vendors the docking branch of the same version
-imslug pins). The crate builds imslug with
+`dear-imgui-rs` / `dear-imgui-sys` / `dear-imgui-ash` at `0.23.0` (Dear ImGui
+`v1.93.1 WIP`). The crate builds imslug with
 `IMSLUG_IMGUI_HEADERS_ONLY=ON` against `dear-imgui-sys`'s headers and forwards
 its `DEP_DEAR_IMGUI_DEFINE_*` values, so only `dear-imgui-sys` compiles Dear
-ImGui.
+ImGui. The adapter selects the 1.92 or 1.93 `ImFontLoader` shape from
+`IMGUI_VERSION_NUM`, so the standalone v1.92.9b build keeps working.
 
 ```rust
 use dear_imgui_rs::Context;
@@ -454,11 +454,32 @@ reset-render-state commands and binds a dynamic viewport matching
 `DisplaySize * FramebufferScale`, so the Slug draws land in the right place at
 any DPI.
 
+For renderers that own their text layout, `imslug-rs` exposes the non-ImGui
+core API as `imslug::text` (no `Context` or `ImDrawData`):
+
+```rust
+use imslug::text;
+
+assert!(text::init(text::config_default()));
+let mut font = text::Font::from_file_ttf("fonts/Inter.ttf", 0).expect("font");
+let metrics = font.metrics(18.0).expect("metrics");
+let mut instances = [text::GlyphInstance::default(); 16];
+let count = font.build_instances('A' as u32, pen_x, pen_y, 18.0, [1.0; 4], &mut instances);
+// Reserve `count` records through imslug_vulkan_reserve_instances (or the
+// OpenGL equivalent), copy them, then draw with the standalone backend.
+```
+
+`text::init` is idempotent and shares one core state with `imslug::init`, so an
+engine can use both paths without reinitializing; a repeated `imslug::init`
+keeps its historical reinitialize behavior. Core fonts are standalone
+(`Font::drop` destroys them) and are not owned by the ImGui atlas.
+
 Tests (headless; lavapipe in CI):
 
 ```sh
 cd ../imslug-rs
 cargo test --features dear-imgui-ash
+cargo test --test text_core             # non-ImGui core text, no GPU
 IMSLUG_REQUIRE_VULKAN=1 cargo test --features dear-imgui-ash --test vulkan_render
 ```
 

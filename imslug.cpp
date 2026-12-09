@@ -112,6 +112,7 @@ namespace ImSlug
         struct Core
         {
             bool Initialized;
+            bool ImGuiInitialized;  // Init() (not just InitCore()) owns the current state
             Config Cfg;
 
             ImSlugPools Pools;
@@ -1031,15 +1032,15 @@ namespace ImSlug
         outInstance->PaintIndex = kNoPaintIndex;  // plain glyph unless a color layer sets it
     }
 
-    bool Init(const Config& config)
+    bool IsInitialized()
     {
-        if (ImGui::GetCurrentContext() == nullptr)
-        {
-            IMSLUG_ASSERT(false && "imslug: call ImSlug::Init() with a live ImGui context (see imslug.h)");
-            return false;
-        }
+        return g_Core.Initialized;
+    }
+
+    bool InitCore(const Config& config)
+    {
         if (g_Core.Initialized)
-            Shutdown();
+            return true;  // first configuration wins; Init() and InitCore() share state
 
         memset(&g_Core, 0, sizeof(g_Core));
         g_Core.Cfg = config;
@@ -1051,12 +1052,37 @@ namespace ImSlug
         g_Core.SlabCapacity = slabCap;
         g_Core.Slabs = (ImSlugGlyphSlab*)calloc(slabCap, sizeof(ImSlugGlyphSlab));
         if (g_Core.Slabs == nullptr)
+        {
+            ImSlugDestroyPools(&g_Core.Pools);
+            memset(&g_Core, 0, sizeof(g_Core));
+            g_Core.ArenaFrameCount = -1;
             return false;
+        }
 
         g_Core.ArenaFrameCount = -1;
         g_Core.Initialized = true;
         ResetArena();
         return true;
+    }
+
+    bool Init(const Config& config)
+    {
+        if (ImGui::GetCurrentContext() == nullptr)
+        {
+            IMSLUG_ASSERT(false && "imslug: call ImSlug::Init() with a live ImGui context (see imslug.h)");
+            return false;
+        }
+
+        // Preserve the pre-core behavior for ImGui users: a repeated Init()
+        // reinitializes with the new configuration. A core-only InitCore()
+        // keeps the first configuration so both paths can share state.
+        if (g_Core.Initialized && g_Core.ImGuiInitialized)
+            Shutdown();
+
+        const bool ok = InitCore(config);
+        if (ok)
+            g_Core.ImGuiInitialized = true;
+        return ok;
     }
 
     void Shutdown()

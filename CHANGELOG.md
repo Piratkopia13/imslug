@@ -8,6 +8,15 @@ All notable changes to imslug are documented in this file. The format follows
 
 ### Added
 
+- **Non-ImGui core text API (`imslug_core.h`).** `imslug_core_{init,shutdown,
+  is_initialized,get_pools,config_default}`, standalone font creation from
+  TTF/OTF or packed `.imslug` data (`imslug_core_create_font_from_*`,
+  `imslug_core_destroy_font`), font/glyph metrics, and
+  `imslug_core_build_glyph_instances`. The header is C11/C++11-clean, does not
+  include `imgui.h`, and shares the font parser, glyph records, pools and frozen
+  instance layout with the ImGui path. `imslug_core_init` is idempotent (first
+  configuration wins) and shares state with `imslug_init`; a repeated
+  `imslug_init` keeps its historical reinitialize behavior.
 - **Standalone Vulkan C API.** `imslug_vulkan_{init,shutdown,upload_pools,
   get_frames_in_flight,get_instance_capacity,get_instance_data,
   reserve_instances,draw,build_ortho_mvp}`, the
@@ -24,10 +33,13 @@ All notable changes to imslug are documented in this file. The format follows
   `imgui_impl_vulkan` adapter) and `IMSLUG_IMGUI_EXTRA_DEFINES` (ABI-aligned
   defines such as `IMGUI_DISABLE_OBSOLETE_FUNCTIONS`).
 - **Rust integration (`imslug-rs`).** Standalone Vulkan and `RenderIO` safe
-  wrappers, a `dear-imgui-rs 0.20` + `dear-imgui-ash 0.20` bridge (font
-  registration via `FontLoader::from_raw`, per-frame prepare/upload/draw), and a
-  headless visual-parity suite (render-pass + dynamic rendering, 1x/2x/3x,
-  packed assets, mixed fallback, ring overflow, debug overlay).
+  wrappers, a `dear-imgui-rs 0.23` + `dear-imgui-ash 0.23` bridge (font
+  registration through the atlas font loader, per-frame prepare/upload/draw), a
+  safe non-ImGui core text wrapper (`imslug::text`), and a headless
+  visual-parity suite (render-pass + dynamic rendering, 1x/2x/3x, packed assets,
+  mixed fallback, ring overflow, debug overlay). The Dear ImGui adapter selects
+  the 1.92 or 1.93 `ImFontLoader` shape from `IMGUI_VERSION_NUM`, so the
+  standalone v1.92.9b pin and dear-imgui's 1.93.1 headers both build.
 - **C example: standalone Vulkan mode.** `imslug_example_c
   --vulkan-standalone` runs a full offscreen frame through `imslug_vulkan_*`
   and a C `RenderIO` (ctest `imslug_c_example_vulkan_standalone`); the CI

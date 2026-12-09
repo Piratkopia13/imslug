@@ -84,6 +84,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// The non-ImGui core text API (fonts, metrics, glyph instances) is a
+// standalone header so it can be consumed without any ImGui-facing declaration.
+// It defines imslug_glyph_instance; the backend entry points below use it.
+#include "imslug_core.h"
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -130,9 +135,9 @@ extern "C"
 
     // Opaque imslug handles (shared by every backend: Vulkan, OpenGL, custom
     // RenderIO backends). The definitions live in imslug_internal.h and are
-    // never needed by a binding.
+    // never needed by a binding. imslug_glyph_instance is defined by
+    // imslug_core.h (its frozen layout is needed to build instances directly).
     typedef struct imslug_pools imslug_pools;
-    typedef struct imslug_glyph_instance imslug_glyph_instance;
 
 // Matches ImWchar of the ImGui build: 16-bit by default, 32-bit with
 // IMGUI_USE_WCHAR32 (or IMSLUG_WCHAR32) — see "ABI conventions" above.
