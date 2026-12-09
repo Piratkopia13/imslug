@@ -64,10 +64,28 @@ extern "C"
     // declaration from imslug_c.h).
     void* ex_imgui_get_draw_data(void);
 
+    // The draw data's display/framebuffer geometry (ImDrawData fields are not
+    // visible in C; the standalone renderer needs them for MVP/scissor math).
+    typedef struct ex_imgui_draw_geometry
+    {
+        float DisplayPosX, DisplayPosY;
+        float DisplaySizeX, DisplaySizeY;
+        float FramebufferScaleX, FramebufferScaleY;
+    } ex_imgui_draw_geometry;
+
+    void ex_imgui_get_draw_geometry(ex_imgui_draw_geometry* out);
+
+    // Issues imslug_draw_callback for every Slug callback command in the current
+    // draw data (the minimal standalone-renderer command walk: element draws
+    // are the stock atlas path and are not recorded here). Must be called
+    // between ImGui::Render() and the next frame, inside the render pass.
+    void ex_imgui_invoke_slug_callbacks(void);
+
 // ---------------------------------------------------------------------------
 // Vulkan (stock Dear ImGui Vulkan backend) — compiled when Vulkan is available
+// and the imslug adapter was built (IMSLUG_VULKAN_IMGUI_BACKEND=ON).
 // ---------------------------------------------------------------------------
-#ifdef IMSLUG_C_EXAMPLE_VULKAN
+#if defined(IMSLUG_C_EXAMPLE_VULKAN) && !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
     // The subset of ImGui_ImplVulkan_InitInfo the example fills; the shim builds
     // the full C++ struct (DescriptorPoolSize > 0 lets the backend create its own
     // descriptor pool).
@@ -91,7 +109,7 @@ extern "C"
 
     // ImGui_ImplVulkan_Shutdown.
     void ex_imgui_vulkan_shutdown(void);
-#endif  // IMSLUG_C_EXAMPLE_VULKAN
+#endif  // IMSLUG_C_EXAMPLE_VULKAN && !IMSLUG_NO_IMGUI_VULKAN_BACKEND
 
 #ifdef __cplusplus
 }

@@ -6,6 +6,39 @@ All notable changes to imslug are documented in this file. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Standalone Vulkan C API.** `imslug_vulkan_{init,shutdown,upload_pools,
+  get_frames_in_flight,get_instance_capacity,get_instance_data,
+  reserve_instances,draw,build_ortho_mvp}`, the
+  `imslug_vulkan_{init_info,draw_info}` PODs/defaults and the
+  `imslug_vulkan_build_ortho_mvp` display-origin matrix. These drive the
+  ImGui-free Vulkan core without the stock ImGui backend.
+- **Renderer-agnostic draw hook.** `imslug_batch`, `imslug_render_io`,
+  `imslug_set_render_io`, `imslug_get_pools`, plus the font-loader interop
+  entries `imslug_get_font_loader` and `imslug_prepare_font_config`, so
+  non-C++ bindings can register their own `RenderIO` and add Slug fonts through
+  their own ImGui wrapper.
+- **Shared-build CMake options.** `IMSLUG_IMGUI_HEADERS_ONLY` (compile against
+  an externally built Dear ImGui), `IMSLUG_VULKAN_IMGUI_BACKEND` (skip the stock
+  `imgui_impl_vulkan` adapter) and `IMSLUG_IMGUI_EXTRA_DEFINES` (ABI-aligned
+  defines such as `IMGUI_DISABLE_OBSOLETE_FUNCTIONS`).
+- **Rust integration (`imslug-rs`).** Standalone Vulkan and `RenderIO` safe
+  wrappers, a `dear-imgui-rs 0.20` + `dear-imgui-ash 0.20` bridge (font
+  registration via `FontLoader::from_raw`, per-frame prepare/upload/draw), and a
+  headless visual-parity suite (render-pass + dynamic rendering, 1x/2x/3x,
+  packed assets, mixed fallback, ring overflow, debug overlay).
+- **C example: standalone Vulkan mode.** `imslug_example_c
+  --vulkan-standalone` runs a full offscreen frame through `imslug_vulkan_*`
+  and a C `RenderIO` (ctest `imslug_c_example_vulkan_standalone`); the CI
+  lavapipe job runs both Vulkan modes.
+
+### Documentation
+
+- `docs/BINDINGS.md` documents the standalone C API, the `RenderIO` contract,
+  font-loader interop and the completed `dear-imgui-rs` integration;
+  `docs/INTEGRATION.md` adds the new build options and a Rust section.
+
 ## [0.1.0] — 2026-11-04
 
 First release. imslug replaces Dear ImGui's bitmap-atlas text rendering with

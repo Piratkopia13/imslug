@@ -6,11 +6,15 @@ consume imslug without the C++ API. The C++ API (`imslug.h`,
 mirror with additions only, and this file records its conventions, the ABI
 policy and the binding status.
 
-Status: the C API and the C example are complete and CI-gated; the
-Rust wrapper crate (`imslug-rs`, a sibling local repository) covers the smoke
-scope (link, context, font registration, clean shutdown). Full rendering through
-`imgui-rs-vulkan-renderer` is explicitly deferred — see
-[the integration answer](#imgui-rs--imgui-rs-vulkan-renderer-status). The
+Status: the C API and the C example are complete and CI-gated. The standalone
+Vulkan core has a C mirror (`imslug_vulkan_*`) plus a renderer-agnostic
+`imslug_set_render_io` hook, so non-C++ renderers can drive the Slug pipeline
+without the stock ImGui Vulkan backend. The Rust wrapper crate (`imslug-rs`, a
+sibling local repository) builds on that with a safe `dear-imgui-rs` +
+`dear-imgui-ash` integration and a headless visual-parity suite. The legacy
+`imgui-rs` 0.12 / `imgui-rs-vulkan-renderer` path remains unsupported because
+it is pinned to Dear ImGui 1.89 — see
+[the Rust integration status](#dear-imgui-rs--dear-imgui-ash-status). The
 `.imslug` packed-asset loader is auto-detected by content in the same
 font-add entry points and comes with two additive C entries —
 `imslug_is_packed_font_data` and `imslug_validate_packed_font_data`; the format
@@ -28,7 +32,8 @@ is documented in `docs/PACKED_FORMAT.md`.
 | `tests/test_c_abi.c` | C11 + strict-warnings compilation and struct-layout gate. |
 | `tests/test_c_api.cpp` | C++ mirror checks (C API vs canonical C++ API, value for value). |
 | `tests/test_packed_loader.cpp` | Packed `.imslug` validation/loader checks incl. the new C entries (runs without the TTF parser). |
-| `imslug-rs` (sibling repo) | Rust wrapper crate: raw `sys` declarations + safe wrapper + smoke test. |
+| `tests/golden/` | Headless Vulkan goldens; `example/c --vulkan-standalone` is the C-API standalone proof. |
+| `imslug-rs` (sibling repo) | Rust wrapper crate: `sys` declarations, safe core/Vulkan wrappers, `dear-imgui-ash` bridge, headless parity suite. |
 
 The C API is compiled into the `imslug` library; the backend C entry points into
 `imslug_vulkan` and `imslug_opengl3` (link the appropriate backend, like the C++
@@ -60,6 +65,11 @@ integration does).
   separately.
 * **Vulkan declarations are conditional**: include `<vulkan/vulkan.h>` before
   `imslug_c.h`, or define `IMSLUG_C_VULKAN` to have the header include it.
+  The standalone core is built with `IMSLUG_VULKAN_IMGUI_BACKEND=ON` (default);
+  an integration that only wants the standalone core configures with
+  `-DIMSLUG_VULKAN_IMGUI_BACKEND=OFF`, which defines
+  `IMSLUG_NO_IMGUI_VULKAN_BACKEND` and hides the `imslug_impl_vulkan_*`
+  declarations.
 * **OpenGL declarations are conditional**: define `IMSLUG_C_OPENGL3` before
   including `imslug_c.h`. The core declarations are always visible, so the
   header stays dependency-free for CPU-only consumers.
@@ -104,6 +114,35 @@ imslug_impl_vulkan_shutdown();
 imslug_shutdown();
 igDestroyContext(NULL);
 ```
+
+A renderer that does not use the stock ImGui Vulkan backend (Rust, Zig, a
+custom C++ renderer) uses the standalone core instead. It registers its own
+`imslug_render_io` and walks the draw commands itself:
+
+```c
+imslug_init(imslug_config_default());
+imslug_vulkan_init_info vk = imslug_vulkan_init_info_default();
+/* fill PhysicalDevice/Device/Queue/QueueFamily/ImageCount/RenderPass ... */
+imslug_vulkan_init(&vk);                       /* no ImGui adapter, no RenderIO */
+imslug_set_render_io(&my_render_io);           /* GetFrameIndex/Reserve/ DrawBatch */
+
+/* per frame, outside the render pass: */
+uint32_t frame_index = frame_counter % imslug_vulkan_get_frames_in_flight();
+imslug_vulkan_upload_pools(cmd, imslug_get_pools(), frame_index);
+imslug_preprocess_draw_data(draw_data);
+
+/* inside the render pass, with the viewport bound: */
+for each ImDrawCmd:
+    if (cmd.UserCallback != NULL && cmd.UserCallbackData != NULL)
+        imslug_draw_callback(list, &cmd);      /* -> RenderIO.DrawBatch */
+```
+
+`imslug_set_render_io` copies the struct (the `Name` string is copied too), but
+`UserData` stays caller-owned and must outlive the registration. The callbacks
+run on the ImGui context thread; they must not unwind into C and must not
+re-enter the pre-pass. Last registration wins, and `imslug_vulkan_init` does
+**not** register a renderer (unlike `imslug_impl_vulkan_init`). See the
+`imslug-rs` crate for a complete safe implementation.
 
 For OpenGL 3.2+ / OpenGL ES 3.0+:
 
@@ -168,10 +207,10 @@ int imslug_validate_packed_font_data(const void* data, int data_size,
 ```
 
 Both are additions (the existing ABI is unchanged); bind them freely.
-`imslug-rs`'s `sys.rs` does not declare them yet — the wrapper only exposes the
-file variant of the font-add path, so packed assets already work through it
-(`add_font_from_file_ttf("font.imslug", ...)`); the explicit validation entries
-can be bound later without a build change.
+`imslug-rs` exposes them as `is_packed_font_data` /
+`validate_packed_font_data`, and its `add_font_from_*` paths auto-detect packed
+assets (`add_font_from_file_ttf("font.imslug", ...)`). `tests/packed.rs` pins
+the committed asset and the corrupt/truncated rejection paths.
 
 ## Vulkan entry points
 
@@ -184,15 +223,41 @@ instance/device API version must be ≥ 1.2 (the committed SPIR-V is 1.5).
 
 `imslug_impl_vulkan_init` maps to the additive C++
 `ImSlug_ImplVulkan_InitFromVulkanInfo` — the entry point for integrations that
-never hold an `ImGui_ImplVulkan_InitInfo` (the C API and future non-C++
-renderers). It registers the render interface and initializes the standalone
-core exactly like `ImSlug_ImplVulkan_Init` does from an
+never hold an `ImGui_ImplVulkan_InitInfo` but still render through the stock
+ImGui Vulkan backend. It registers the render interface and initializes the
+standalone core exactly like `ImSlug_ImplVulkan_Init` does from an
 `ImGui_ImplVulkan_InitInfo`; the debug overlay seeds from
 `Config::DebugDrawBounds`.
 
+The standalone core entries — `imslug_vulkan_{init,shutdown,upload_pools,
+get_frames_in_flight,get_instance_capacity,get_instance_data,
+reserve_instances,draw,build_ortho_mvp}` plus
+`imslug_vulkan_{init_info,draw_info}_default` — do **not** register a renderer
+and do **not** touch ImGui's Vulkan backend. `imslug_vulkan_upload_pools` takes
+the explicit `frame_index` and selects it as the instance-ring slot (resetting
+the reservation cursor); `imslug_vulkan_reserve_instances` then hands out
+slot-relative records. `imslug_vulkan_draw` records the whole Slug draw, so the
+caller only owns the viewport and the render pass / dynamic-rendering scope.
+`imslug_vulkan_build_ortho_mvp` accepts a non-zero display origin (the
+multi-viewport-ready matrix); with `(0, 0)` it matches the C++
+`ImSlugVulkanBuildOrthoMVP` bit for bit.
+
 Debug overlay flags: `IMSLUG_VULKAN_DEBUG_OVERLAY_GLYPH_BOUNDS`,
-`..._BAND_GRID`, `..._REF_HEAT` (combine; 0 = off) via
+`..._BAND_GRID`, `..._REF_HEAT` (combine; 0 = off). The standalone path passes
+them in `imslug_vulkan_draw_info::DebugFlags`; the ImGui adapter has
 `imslug_impl_vulkan_set_debug_overlay` / `..._get_debug_overlay`.
+
+## Font loader interop
+
+Bindings that add fonts through their own ImGui wrapper (cimgui,
+`dear-imgui-rs`, a custom C++ overlay) can obtain imslug's loader:
+`imslug_get_font_loader()` returns the stable `ImFontLoader*`, and
+`imslug_prepare_font_config()` installs it plus the metric-neutral fields
+(`Oversample* = 1`, `RasterizerDensity = 1`, no snapping/offsets/advance caps).
+Add the TTF bytes through the wrapper's normal `AddFontFromMemoryTTF` path with
+that config. `dear-imgui-rs` wraps it as
+`FontConfig::font_loader(imslug::slug_font_loader())`; the resulting `FontId`
+is atlas-validated and safe to push.
 
 ## Ownership and shutdown
 
@@ -232,65 +297,82 @@ Debug overlay flags: `IMSLUG_VULKAN_DEBUG_OVERLAY_GLYPH_BOUNDS`,
 
 ## Rust bindings (`imslug-rs`, sibling repo)
 
-`../imslug-rs` (sibling checkout; local git repo, branch `main`, no remote —
-same machine only) contains the `imslug` wrapper crate:
+`../imslug-rs` (sibling checkout, public GitHub repo
+[`Piratkopia13/imslug-rs`](https://github.com/Piratkopia13/imslug-rs)) contains
+the `imslug` wrapper crate. It builds imslug through
+CMake and links it against the Dear ImGui build owned by `dear-imgui-sys`, so
+the crate, `dear-imgui-rs`, `dear-imgui-ash` and the C++ core share one ImGui
+instance and one symbol table (the crate keeps `links = "imslug"`,
+`dear-imgui-sys` keeps `links = "dear-imgui"`).
 
-* `src/sys.rs` — hand-written `extern "C"` declarations mirroring
-  `imslug_c.h` (no bindgen/libclang requirement) for the core API.
-* `src/lib.rs` — the safe wrapper: `Config`, `init`, `shutdown`,
-  `add_font_from_file_ttf`, `is_registered`, `Statistics`, `version`, and a
-  minimal `context` module (create/destroy) through the crate's C++ shim.
-* `build.rs` — configures + builds the imslug CMake project in
-  `target/imslug-cmake` (override the source tree with `IMSLUG_SOURCE_DIR`,
-  the build with `IMSLUG_RS_BUILD_DIR`) and compiles `src/imslug_rs_shim.cpp`
-  against the fetched Dear ImGui headers. It emits the link flags for
-  `imslug`, `imslug_stb`, `imslug_imgui` (and `imslug_vulkan` when the backend
-  is built).
-* `tests/smoke.rs` — the smoke test: create context, init, add a font from
-  `../imslug/tests/fonts/Roboto-Regular.ttf` (override with
-  `IMSLUG_RS_FONT`), check registration + statistics, clean shutdown.
+* `src/sys.rs` — hand-written `extern "C"` declarations mirroring `imslug_c.h`
+  (core, font-loader interop, RenderIO, packed assets and the standalone Vulkan
+  core; no bindgen/libclang requirement), plus size/offset ABI tests.
+* `src/lib.rs` — safe core wrapper: `Config`, `init`, `shutdown`,
+  `add_font_from_*`, `is_registered`, packed-asset validation, `Statistics`,
+  version, `preprocess_draw_data`, and `slug_font_loader()` (typed
+  `dear_imgui_rs::FontLoader`).
+* `src/vulkan.rs` — `VulkanBackend` RAII lifetime, `FrameDrawParams` +
+  `frame_scope`, the C `RenderIO` trampolines (panic-contained), scissor
+  clamping and the ortho MVP.
+* `src/dear_imgui_ash.rs` — `add_font_from_file_ttf`/`add_font_from_memory`
+  returning an atlas-validated `FontId`, plus `SlugAshBridge`
+  (`prepare_and_upload` → `cmd_draw`) for `dear-imgui-ash`.
+* `build.rs` — configures/builds imslug in `target/imslug-cmake` (`-bundled` /
+  `-core` for the other Dear ImGui ownership modes; override with
+  `IMSLUG_SOURCE_DIR` / `IMSLUG_RS_BUILD_DIR`). Under `dear-imgui` it compiles
+  headers-only against `DEP_DEAR_IMGUI_IMGUI_INCLUDE_PATH`, forwards every
+  `DEP_DEAR_IMGUI_DEFINE_*`, disables the ImGui Vulkan adapter, aligns
+  `IMSLUG_WCHAR32` and the MSVC CRT (`crt-static` → `/MT`), tracks the imslug
+  sources with `rerun-if-changed` and reconfigures when its recorded inputs
+  change. Under `bundled-imgui` it keeps the standalone CMake build and the
+  small context shim.
+* `tests/vulkan_render.rs` — headless visual parity (render-pass + dynamic
+  rendering, 1x/2x/3x), packed asset, mixed fallback, ring overflow and the
+  glyph-bounds overlay, using imslug's golden budgets.
+* `tests/packed.rs` — `.imslug` validation; `tests/smoke.rs` — bundled CPU smoke.
 
 ```sh
 cd ../imslug-rs
-cargo test        # builds imslug via CMake, links, runs the smoke test
-cargo build
+cargo test                                                   # shared dear-imgui build
+cargo test --no-default-features --features bundled-imgui,wchar32
+cargo test --features dear-imgui-ash                         # including Vulkan
+IMSLUG_REQUIRE_VULKAN=1 cargo test --features dear-imgui-ash --test vulkan_render
 ```
 
-Scope: the smoke test intentionally stops before rendering (no Vulkan device
-handling in Rust yet). `sys.rs` deliberately binds the **core API only**; the
-Vulkan entry points of `imslug_c.h` arrive with the renderer integration
-below (the crate's `build.rs` already links the `imslug_vulkan` static library
-when the imslug checkout builds it, so adding the declarations later needs no
-build changes).
+The Vulkan suite skips cleanly (`[skip]`) when no device exists;
+`IMSLUG_REQUIRE_VULKAN=1` makes that a failure (the CI lavapipe setting).
 
-## `imgui-rs` / `imgui-rs-vulkan-renderer` status
+## `dear-imgui-rs` / `dear-imgui-ash` status
 
-**Decision: the full `imgui-rs-vulkan-renderer` integration is deferred.**
-What it needs, precisely:
+**Decision: `dear-imgui-rs` 0.20 + `dear-imgui-ash` 0.20 is the supported
+Rust path** (Dear ImGui v1.92.9b docking, matching imslug's pinned ABI). The
+three old blockers are resolved:
 
-1. **A renderer-agnostic draw hook.** Today the Slug draw path
-   (`ImSlugRenderIO::DrawBatch`) is bound to the stock ImGui Vulkan backend's
-   published render state (`ImGui_ImplVulkan_RenderState`: command buffer,
-   pipeline layout, framebuffer size). A pure-Rust renderer never sets that;
-   it needs either an additive backend API to publish its render state /
-   record Slug draws itself, or a renderer-side hook. That is a new backend
-   contract, not a C-mirror concern.
-2. **A single shared Dear ImGui build.** `imgui-rs` compiles its own
-   `imgui-sys`; imslug must be compiled against the *same* ImGui instance
-   (same headers, one set of symbols), or pointer/interop mixing breaks. A
-   real integration has to solve the shared-build problem (e.g. build imslug
-   against `imgui-sys`'s sources) — the current crate deliberately keeps its
-   own build for the standalone smoke scope.
-3. **An upstream/extension point in `imgui-rs-vulkan-renderer`.**
-   Its `Renderer::cmd_draw` records *its own* pipelines/descriptors from the
-   ImGui draw data and does not expose a way to record a foreign pipeline
-   (the Slug instanced draw with the instance-ring buffer) into the same
-   command buffer. That requires an upstream change or a fork/wrapper
-   renderer.
+1. **Renderer-agnostic draw hook.** `imslug_set_render_io` registers a custom
+   `ImSlugRenderIO` with user data; the standalone `imslug_vulkan_*` mirror
+   records the draws. The Slug path no longer depends on
+   `ImGui_ImplVulkan_RenderState`.
+2. **A single shared Dear ImGui build.** `imslug-rs` configures imslug with
+   `IMSLUG_IMGUI_HEADERS_ONLY=ON` and `IMSLUG_VULKAN_IMGUI_BACKEND=OFF` against
+   `dear-imgui-sys`'s exact headers/defines; only `dear-imgui-sys` compiles
+   Dear ImGui. The `dear-imgui-rs` `FontId` is produced by
+   `FontConfig::font_loader(imslug::slug_font_loader())`, so no private handle
+   construction is needed.
+3. **Renderer callback support.** `dear-imgui-ash` executes
+   `DrawCmd::RawCallback` and `DrawCmd::ResetRenderState` in command order and
+   publishes the dynamic viewport matching `DisplaySize * FramebufferScale`.
+   `SlugAshBridge` runs the pre-pass between `prepare_frame` and `cmd_draw`.
 
-Because of (1)–(3), the integration is a dedicated follow-up effort; the C API
-and `imslug-rs` are its prerequisites (they already expose the
-core + a Vulkan init that takes plain Vulkan objects).
+Known limits: one RenderIO per process (last registration wins); the bridge is
+single-threaded and synchronous (`FrameSnapshot`/detached rendering rejects raw
+callbacks); multi-viewport secondary viewports remain deferred (documented in
+`INTEGRATION.md` §9 and `DESIGN.md` §8). The legacy `imgui-rs` 0.12
+(Dear ImGui 1.89.2) and `imgui-rs` `main` (1.91.3) stay below imslug's
+1.92.8 floor, and `imgui-rs-vulkan-renderer` ignores the callback commands; a
+compatibility shim would have to reimplement the 1.92 dynamic font system and
+is not planned. The `rusty-sail` consumer migration is a separate, owner-owned
+follow-up.
 
 ## CI coverage
 
@@ -299,8 +381,13 @@ core + a Vulkan init that takes plain Vulkan objects).
   `scripts/test.*`. The packed-asset suites (`imslug_packed_loader`,
   `imslug_packed_roundtrip`, `imslug_asset_fresh`, `imslug_golden_packed*`) run
   in the same jobs.
-* The lavapipe job also runs `build/imslug_example_c --vulkan`, the full
-  offscreen frame through the C API (validation layers on).
+* The lavapipe job also runs `build/imslug_example_c --vulkan` (stock ImGui
+  adapter) and `--vulkan-standalone` (standalone `imslug_vulkan_*` +
+  `imslug_set_render_io`), full offscreen frames through the C API with
+  validation layers on.
+* A headers-only configure job builds `imslug` + `imslug_vulkan` with
+  `-DIMSLUG_IMGUI_HEADERS_ONLY=ON -DIMSLUG_VULKAN_IMGUI_BACKEND=OFF` against an
+  external Dear ImGui tree, proving the shared-build path used by `imslug-rs`.
 * A dedicated no-parser job configures with `-DIMSLUG_TTF_PARSER=OFF`, runs the
   packed suites + goldens and the example entirely from the committed asset
   (proving the "no font parser in the app" deployment).

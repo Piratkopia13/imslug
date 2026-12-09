@@ -168,5 +168,6 @@ and the validation-layer output.
 
 **What is not in v0.1?**
 OTF/CFF (above), multi-viewport beyond compatible render passes, packed color
-assets, and the `imgui-rs-vulkan-renderer` integration (prerequisites documented
-in `docs/BINDINGS.md`). `DESIGN.md` §8 is the authoritative list.
+assets, and the legacy `imgui-rs` 0.12 / `imgui-rs-vulkan-renderer` path (it is
+below the Dear ImGui 1.92 floor; use `dear-imgui-rs` + `dear-imgui-ash` via
+`imslug-rs` instead). `DESIGN.md` §8 is the authoritative list.

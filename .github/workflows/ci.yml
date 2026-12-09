@@ -135,8 +135,49 @@ jobs:
         run: ./scripts/build.sh
       - name: Golden images (monochrome scenes + Slug-vs-atlas + emoji, both render paths)
         run: ./scripts/golden.sh
-      - name: C example - headless Vulkan frame through the C API
-        run: ./build/imslug_example_c --vulkan --screenshot build/golden/c_example.ppm
+      - name: C example - headless Vulkan frames (stock adapter + standalone RenderIO)
+        run: |
+          ./build/imslug_example_c --vulkan --screenshot build/golden/c_example.ppm
+          ./build/imslug_example_c --vulkan-standalone --screenshot build/golden/c_example_standalone.ppm
+
+  # The headers-only configuration is the shared-build path used by
+  # `imslug-rs` / `dear-imgui-sys`: an external Dear ImGui owns the symbols,
+  # imslug compiles against its headers with the same defines, and the stock
+  # imgui_impl_vulkan adapter is disabled (standalone Vulkan only).
+  bindings-headers:
+    name: Header-only Dear ImGui (bindings build)
+    if: github.event_name != 'schedule'
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Dear ImGui headers at the pinned tag + Vulkan headers
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          IMGUI_TAG: v1.92.9b
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev
+          git clone --depth 1 --branch "$IMGUI_TAG" https://github.com/ocornut/imgui.git "$RUNNER_TEMP/imgui"
+      - name: Configure + build (headers-only, no ImGui Vulkan adapter)
+        env:
+          IMSLUG_BUILD_DIR: build-headers
+          IMSLUG_CMAKE_DEFINES: >-
+            -DIMSLUG_IMGUI_HEADERS_ONLY=ON
+            -DIMSLUG_IMGUI_DIR=${{ runner.temp }}/imgui
+            -DIMSLUG_VULKAN_IMGUI_BACKEND=OFF
+            -DIMSLUG_BUILD_TESTS=OFF
+            -DIMSLUG_BUILD_C_EXAMPLE=OFF
+            -DIMSLUG_BUILD_TOOLS=OFF
+            -DIMSLUG_BACKEND_OPENGL3=OFF
+            -DIMSLUG_IMGUI_EXTRA_DEFINES=IMGUI_DISABLE_OBSOLETE_FUNCTIONS=1;IMGUI_USE_WCHAR32=1
+        run: ./scripts/build.sh
+      - name: The archive must not contain a second Dear ImGui build
+        run: |
+          test ! -e build-headers/libimslug_imgui.a
+          test -e build-headers/libimslug.a
+          test -e build-headers/libimslug_vulkan.a
 
   # The no-parser configuration (IMSLUG_TTF_PARSER=OFF) proves the packed
   # `.imslug` path without any stb_truetype in the build: the packed loader

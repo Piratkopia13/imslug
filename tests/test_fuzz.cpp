@@ -773,7 +773,7 @@ namespace
         // Dispatch the callbacks the way a backend does (exercises the trampoline
         // and validates every batch's scissor through FakeDraw).
         if (drawData != nullptr)
-            for (int listIndex = 0; listIndex < drawData->CmdListsCount; ++listIndex)
+            for (int listIndex = 0; listIndex < drawData->CmdLists.Size; ++listIndex)
             {
                 const ImDrawList* list = drawData->CmdLists[listIndex];
                 for (int i = 0; i < list->CmdBuffer.Size; ++i)
@@ -788,7 +788,7 @@ namespace
 
         // ---- structure ------------------------------------------------------
         if (drawData != nullptr)
-            for (int listIndex = 0; listIndex < drawData->CmdListsCount; ++listIndex)
+            for (int listIndex = 0; listIndex < drawData->CmdLists.Size; ++listIndex)
             {
                 const ImDrawList* list = drawData->CmdLists[listIndex];
                 for (int i = 0; i < list->CmdBuffer.Size; ++i)
@@ -1066,7 +1066,7 @@ namespace
         }
         int callbacks = 0;
         if (drawData != nullptr)
-            for (int listIndex = 0; listIndex < drawData->CmdListsCount; ++listIndex)
+            for (int listIndex = 0; listIndex < drawData->CmdLists.Size; ++listIndex)
             {
                 const ImDrawList* list = drawData->CmdLists[listIndex];
                 for (int i = 0; i < list->CmdBuffer.Size; ++i)
@@ -1149,7 +1149,7 @@ namespace
         const ImDrawData* drawData = ImGui::GetDrawData();
         if (drawData == nullptr)
             return;
-        for (int listIndex = 0; listIndex < drawData->CmdListsCount; ++listIndex)
+        for (int listIndex = 0; listIndex < drawData->CmdLists.Size; ++listIndex)
         {
             const ImDrawList* list = drawData->CmdLists[listIndex];
             std::printf("  list %d: %d verts, %d idx, %d cmds\n", listIndex, list->VtxBuffer.Size, list->IdxBuffer.Size,

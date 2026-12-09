@@ -32,6 +32,10 @@ fork), targets ImGui ≥ 1.92.8. **Read this file first and keep it accurate.**
 
 * v0.1.0 released: version macros final (`imslug.h`, `imslug_c.h`,
   `CMakeLists.txt`), `CHANGELOG.md` entry finalized.
+* Rust integration landed (unreleased): standalone Vulkan C API +
+  `imslug_set_render_io`, font-loader interop, headers-only CMake mode, and the
+  sibling `../imslug-rs` crate with its `dear-imgui-rs`/`dear-imgui-ash` bridge
+  and headless parity suite. `rusty-sail` migration stays owner-owned.
 * Three GPU backends are landed in v0.1.0: Vulkan (`backends/imslug_impl_vulkan.*`),
   WebGPU (`backends/imslug_impl_webgpu.*`, `shaders/wgsl/`, `scripts/build_web.*`,
   `scripts/web_smoke.*`; deployed to GitHub Pages via `.github/workflows/pages.yml`),
@@ -114,6 +118,18 @@ Windows (cmd or PowerShell) / Linux + macOS (POSIX sh):
   16-bit configuration instead (the C ABI's `imslug_wchar` follows). With a
   caller-provided `imgui` target the option cannot apply the define: a
   configure-time AUTHOR_WARNING says so.
+* `IMSLUG_IMGUI_HEADERS_ONLY` (configure option, default OFF) compiles imslug
+  against `IMSLUG_IMGUI_DIR` headers only and skips the `imslug_imgui` archive:
+  an external build (e.g. `dear-imgui-sys`) owns the Dear ImGui symbols. Pair it
+  with `IMSLUG_VULKAN_IMGUI_BACKEND=OFF` for a non-ImGui Vulkan renderer.
+* `IMSLUG_VULKAN_IMGUI_BACKEND` (configure option, default ON) builds the stock
+  `imgui_impl_vulkan` adapter and the `imslug_impl_vulkan_*` C entries; OFF
+  defines `IMSLUG_NO_IMGUI_VULKAN_BACKEND` (PUBLIC) and keeps only the
+  standalone `imslug_vulkan_*` core.
+* `IMSLUG_IMGUI_EXTRA_DEFINES` (configure option, empty) is a semicolon list of
+  extra defines applied to imslug and the Dear ImGui TUs (for example
+  `IMGUI_DISABLE_OBSOLETE_FUNCTIONS=1`); `imslug-rs` forwards
+  `DEP_DEAR_IMGUI_DEFINE_*` here.
 * `IMSLUG_BACKEND_WEBGPU` (configure option; default ON under Emscripten, OFF
   elsewhere) builds the WebGPU backend module + the third-party
   `imgui_impl_wgpu` target. `scripts\build_web.bat` / `scripts/build_web.sh` is
@@ -151,9 +167,12 @@ Windows (cmd or PowerShell) / Linux + macOS (POSIX sh):
 * `IMSLUG_BUILD_C_EXAMPLE` (configure option, default ON) builds the pure-C11
   example (`build/imslug_example_c.exe`): the default run is a CPU smoke
   (context, init, add font, one headless frame, shutdown; ctest
-  `imslug_c_example`), `--vulkan` renders one offscreen frame through the C API
-  (ctest `imslug_c_example_vulkan`, skips with exit 77 without a device).
-  `IMSLUG_BUILD_C_EXAMPLE=OFF` skips it (e.g. in embedded/CI CPU-only builds).
+  `imslug_c_example`), `--vulkan` renders one offscreen frame through the stock
+  ImGui adapter (ctest `imslug_c_example_vulkan`), and `--vulkan-standalone`
+  drives `imslug_vulkan_*` + a C `RenderIO` without the stock backend (ctest
+  `imslug_c_example_vulkan_standalone`); both skip with exit 77 without a
+  device. `IMSLUG_BUILD_C_EXAMPLE=OFF` skips it (e.g. embedded/CI CPU-only
+  builds).
 * Fetched, gitignored test assets (optional; suites skip when absent):
   `scripts/fetch_cjk_font.*` (Noto Sans SC subset) and
   `scripts/fetch_emoji_font.*` (Noto Color Emoji, COLR v1). Provenance and

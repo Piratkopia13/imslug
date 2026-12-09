@@ -1159,11 +1159,11 @@ namespace
     void CaptureDrawStats()
     {
         const ImDrawData* drawData = ImGui::GetDrawData();
-        g_App.LastCmdLists = drawData->CmdListsCount;
+        g_App.LastCmdLists = drawData->CmdLists.Size;
         g_App.LastVtxCount = drawData->TotalVtxCount;
         g_App.LastIdxCount = drawData->TotalIdxCount;
         g_App.LastDrawCommands = 0;
-        for (int i = 0; i < drawData->CmdListsCount; ++i)
+        for (int i = 0; i < drawData->CmdLists.Size; ++i)
             g_App.LastDrawCommands += drawData->CmdLists[i]->CmdBuffer.Size;
     }
 

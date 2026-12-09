@@ -123,9 +123,16 @@ extern "C"
     // ---------------------------------------------------------------------------
     typedef struct ImFont ImFont;
     typedef struct ImFontConfig ImFontConfig;
+    typedef struct ImFontLoader ImFontLoader;
     typedef struct ImDrawData ImDrawData;
     typedef struct ImDrawList ImDrawList;
     typedef struct ImDrawCmd ImDrawCmd;
+
+    // Opaque imslug handles (shared by every backend: Vulkan, OpenGL, custom
+    // RenderIO backends). The definitions live in imslug_internal.h and are
+    // never needed by a binding.
+    typedef struct imslug_pools imslug_pools;
+    typedef struct imslug_glyph_instance imslug_glyph_instance;
 
 // Matches ImWchar of the ImGui build: 16-bit by default, 32-bit with
 // IMGUI_USE_WCHAR32 (or IMSLUG_WCHAR32) — see "ABI conventions" above.
@@ -245,6 +252,85 @@ typedef uint16_t imslug_wchar;
                                                       int error_message_capacity);
 
     // ---------------------------------------------------------------------------
+    // Custom renderer registration (backend-facing, additions only)
+    // ---------------------------------------------------------------------------
+    // A non-C++ renderer (Rust, Zig, ...) registers this struct to receive the
+    // per-frame callbacks the pre-pass needs. Backend modules built by imslug
+    // (imslug_impl_vulkan_init, imslug_impl_opengl3_init) register their own;
+    // a custom renderer that drives the standalone backend core (for example
+    // imslug_vulkan_init) registers itself instead and MUST NOT also call the
+    // imslug_impl_* init entry points (one RenderIO per process: the last
+    // registration wins).
+    //
+    // Every callback runs on the thread that owns the ImGui context, inside
+    // imslug_preprocess_draw_data (GetFrameIndex, ReserveInstances) or
+    // imslug_draw_callback (DrawBatch). They must not unwind into C, and must
+    // not re-enter imslug_preprocess_draw_data, imslug_init or
+    // imslug_shutdown.
+    typedef struct imslug_batch
+    {
+        uint32_t Magic;          // IMSLUG_BATCH_MAGIC ('IMSB')
+        uint32_t FrameIndex;     // backend ring slot from GetFrameIndex
+        uint32_t FirstInstance;  // slot-relative first instance
+        uint32_t InstanceCount;  // instances to draw (0 = skip)
+        float ClipMinX;          // ImGui display coordinates (logical px)
+        float ClipMinY;
+        float ClipMaxX;
+        float ClipMaxY;
+    } imslug_batch;
+
+// IMSLUG_BATCH_MAGIC sanity value; a binding may check it before using a
+// batch received through DrawBatch.
+#define IMSLUG_BATCH_MAGIC 0x494D5342u
+
+    typedef struct imslug_render_io
+    {
+        // Diagnostic label; copied on registration. Must be non-NULL.
+        const char* Name;
+        // Caller-owned pointer passed verbatim to every callback. It must stay
+        // valid until imslug_set_render_io(NULL) (or imslug_shutdown).
+        void* UserData;
+        // Ring slot the backend is currently filling (advanced once per frame,
+        // before the pre-pass). Must match the slot passed to the backend's
+        // frame start / upload call.
+        uint32_t (*GetFrameIndex)(void* user_data);
+        // Reserves `count` contiguous instance records in that slot. Return the
+        // slot-relative base and write the first instance to
+        // `out_first_instance`; return NULL when the frame's capacity is
+        // exhausted (the pre-pass drops that run).
+        imslug_glyph_instance* (*ReserveInstances)(void* user_data, uint32_t count, uint32_t* out_first_instance);
+        // Records one Slug draw into the active command buffer. The clip rect
+        // is in ImGui display coordinates; the batch's FrameIndex/FirstInstance
+        // select the ring slot.
+        void (*DrawBatch)(void* user_data, const imslug_batch* batch);
+    } imslug_render_io;
+
+    // Returns the core-owned glyph/paint pools; NULL before imslug_init() or
+    // after imslug_shutdown(). Pass it to the backend's pool-upload entry point.
+    IMSLUG_C_API imslug_pools* imslug_get_pools(void);
+
+    // Registers (non-NULL) or unregisters (NULL) a custom renderer. Returns 1
+    // on success; returns 0 (leaving a prior registration untouched) when
+    // render_io != NULL and its Name, GetFrameIndex, ReserveInstances or
+    // DrawBatch is NULL.
+    IMSLUG_C_API int imslug_set_render_io(const imslug_render_io* render_io);
+
+    // ---------------------------------------------------------------------------
+    // Font loader interop (custom ImGui bindings)
+    // ---------------------------------------------------------------------------
+    // The `ImFontLoader` imslug installs on its font sources. Bindings that add
+    // fonts through their own ImGui wrapper (cimgui, dear-imgui-rs, ...) set
+    // this loader on the ImFontConfig and pass the TTF bytes to the atlas.
+    // Use imslug_prepare_font_config to also apply the metric-neutral settings
+    // the analytic bake requires.
+    IMSLUG_C_API const ImFontLoader* imslug_get_font_loader(void);
+
+    // Applies imslug's metric-neutral settings and installs imslug_get_font_loader()
+    // on `font_config`. Must be called before the config is passed to ImGui's
+    // AddFontFrom*; see imslug_add_font_from_* for the enforced fields.
+    IMSLUG_C_API void imslug_prepare_font_config(ImFontConfig* font_config);
+
+    // ---------------------------------------------------------------------------
     // Draw pipeline (backend-facing)
     // ---------------------------------------------------------------------------
     // Rewrites the draw data in place so text runs of registered fonts become
@@ -334,12 +420,80 @@ typedef uint16_t imslug_wchar;
     // matching ImSlugVulkanInitInfo's C++ default construction.
     IMSLUG_C_API imslug_vulkan_init_info imslug_vulkan_init_info_default(void);
 
-    // Initializes the standalone Vulkan core (pools, descriptor sets, instance
-    // ring, pipelines created lazily) and registers the render interface the
-    // pre-pass uses — the C entry point of ImSlug_ImplVulkan_InitFromVulkanInfo.
-    // Requires imslug_init() first (for Config::DebugDrawBounds /
-    // MaxInstancesPerFrame) and a live ImGui context. Returns 1 on success, 0 when
-    // the device cannot be used (nothing is left behind).
+    // -----------------------------------------------------------------------
+    // Standalone core (no ImGui adapter / no ImGui_ImplVulkan_*)
+    // -----------------------------------------------------------------------
+    // These entries drive the ImGui-free Vulkan renderer directly. They do NOT
+    // register a render interface: register your own with
+    // imslug_set_render_io() and call imslug_preprocess_draw_data() yourself.
+    // This is the path for non-C++ renderers (imslug-rs / dear-imgui-ash).
+    IMSLUG_C_API int imslug_vulkan_init(const imslug_vulkan_init_info* init_info);
+    IMSLUG_C_API void imslug_vulkan_shutdown(void);
+
+    // Records the current frame's pool uploads into `cmd` (outside a render
+    // pass) and selects frame_index as the instance-ring slot. Returns 1 on
+    // success, 0 on invalid arguments or an uninitialized backend.
+    IMSLUG_C_API int imslug_vulkan_upload_pools(VkCommandBuffer cmd, imslug_pools* pools, uint32_t frame_index);
+
+    IMSLUG_C_API uint32_t imslug_vulkan_get_frames_in_flight(void);
+    IMSLUG_C_API uint32_t imslug_vulkan_get_instance_capacity(void);
+
+    // Base pointer of frame_index's ring slot. Valid until the next ring growth
+    // or shutdown; re-fetch after upload_pools/reserve_instances and never cache
+    // across frames.
+    IMSLUG_C_API imslug_glyph_instance* imslug_vulkan_get_instance_data(uint32_t frame_index);
+
+    // Reserves count contiguous instances in the slot selected by the last
+    // upload_pools call. Returns the slot-relative base and writes the first
+    // instance index; NULL when the frame's capacity is exhausted (one-time
+    // warning; the default capacity grows on the next frame).
+    IMSLUG_C_API imslug_glyph_instance* imslug_vulkan_reserve_instances(uint32_t count, uint32_t* out_first_instance);
+
+    typedef struct imslug_vulkan_draw_info
+    {
+        uint32_t FrameIndex;      // < imslug_vulkan_get_frames_in_flight()
+        VkRenderPass RenderPass;  // VK_NULL_HANDLE => dynamic rendering
+        uint32_t Subpass;
+        uint32_t FirstInstance;  // slot-relative index into get_instance_data(FrameIndex)
+        uint32_t InstanceCount;
+        float MVP[16];        // 4 rows: display pixels -> Vulkan clip space
+        float ViewportWidth;  // physical framebuffer pixels (bound VkViewport)
+        float ViewportHeight;
+        VkRect2D Scissor;     // physical framebuffer pixels, caller-clamped
+        uint32_t DebugFlags;  // IMSLUG_VULKAN_DEBUG_OVERLAY_*
+    } imslug_vulkan_draw_info;
+
+    IMSLUG_C_API imslug_vulkan_draw_info imslug_vulkan_draw_info_default(void);
+
+    // Records one complete Slug draw (pipeline, descriptor set, vertex buffer,
+    // push constants, scissor, vkCmdDraw). The caller owns the bound viewport.
+    // Out-of-range FrameIndex/FirstInstance and pre-upload calls are no-ops.
+    IMSLUG_C_API void imslug_vulkan_draw(VkCommandBuffer cmd, const imslug_vulkan_draw_info* draw_info);
+
+    // Builds the Y-down display -> Vulkan clip ortho matrix for a viewport at
+    // (display_pos_x, display_pos_y), as imslug_vulkan_draw_info::MVP expects.
+    // No-op when width/height <= 0 or out_mvp is NULL.
+    IMSLUG_C_API void imslug_vulkan_build_ortho_mvp(float display_pos_x, float display_pos_y, float display_width,
+                                                    float display_height, float out_mvp[16]);
+
+// Debug overlay flags (mirror of ImSlugVulkanDebugOverlay). Pass them in
+// imslug_vulkan_draw_info::DebugFlags on the standalone path.
+#define IMSLUG_VULKAN_DEBUG_OVERLAY_NONE 0u
+#define IMSLUG_VULKAN_DEBUG_OVERLAY_GLYPH_BOUNDS (1u << 0)
+#define IMSLUG_VULKAN_DEBUG_OVERLAY_BAND_GRID (1u << 1)
+#define IMSLUG_VULKAN_DEBUG_OVERLAY_REF_HEAT (1u << 2)
+
+#if !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
+
+    // -----------------------------------------------------------------------
+    // ImGui adapter (stock ImGui Vulkan backend; backends/imslug_impl_vulkan.h)
+    // -----------------------------------------------------------------------
+    // Initializes the Vulkan core (pools, descriptor sets, instance ring,
+    // pipelines created lazily) and registers the render interface the pre-pass
+    // uses — the C entry point of ImSlug_ImplVulkan_InitFromVulkanInfo. Requires
+    // imslug_init() first (for Config::DebugDrawBounds / MaxInstancesPerFrame)
+    // and a live ImGui context. Returns 1 on success, 0 when the device cannot
+    // be used (nothing is left behind).
     IMSLUG_C_API int imslug_impl_vulkan_init(imslug_vulkan_init_info init_info);
 
     // Unregisters the render interface and shuts the Vulkan core down (waits for
@@ -360,18 +514,14 @@ typedef uint16_t imslug_wchar;
     IMSLUG_C_API void imslug_impl_vulkan_render_draw_data(ImDrawData* draw_data, VkCommandBuffer cmd,
                                                           VkPipeline main_pipeline);
 
-// Debug overlay flags (mirror of ImSlugVulkanDebugOverlay).
-#define IMSLUG_VULKAN_DEBUG_OVERLAY_NONE 0u
-#define IMSLUG_VULKAN_DEBUG_OVERLAY_GLYPH_BOUNDS (1u << 0)
-#define IMSLUG_VULKAN_DEBUG_OVERLAY_BAND_GRID (1u << 1)
-#define IMSLUG_VULKAN_DEBUG_OVERLAY_REF_HEAT (1u << 2)
-
     // Runtime toggle for the debug overlay (combine the flags above; 0 = off).
     // The initial value comes from Config::DebugDrawBounds (glyph bounds); takes
     // effect on the next render; a call before init is ignored in release (debug
     // asserts).
     IMSLUG_C_API void imslug_impl_vulkan_set_debug_overlay(uint32_t overlay_flags);
     IMSLUG_C_API uint32_t imslug_impl_vulkan_get_debug_overlay(void);
+
+#endif  // !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
 
 #endif  // VK_VERSION_1_0
 
@@ -380,9 +530,6 @@ typedef uint16_t imslug_wchar;
     // ========================================================================
     // Standalone OpenGL 3.2+ / OpenGL ES 3.0+ C API
     // ========================================================================
-
-    typedef struct imslug_pools imslug_pools;
-    typedef struct imslug_glyph_instance imslug_glyph_instance;
 
     typedef void (*imslug_opengl3_proc)(void);
     typedef imslug_opengl3_proc (*imslug_opengl3_get_proc_address_fn)(const char* proc_name, void* user_data);

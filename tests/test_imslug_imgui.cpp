@@ -115,7 +115,7 @@ namespace
     int DispatchSlugCallbacks(const ImDrawData* drawData)
     {
         int draws = 0;
-        for (int listIndex = 0; listIndex < drawData->CmdListsCount; ++listIndex)
+        for (int listIndex = 0; listIndex < drawData->CmdLists.Size; ++listIndex)
         {
             const ImDrawList* list = drawData->CmdLists[listIndex];
             for (int cmdIndex = 0; cmdIndex < list->CmdBuffer.Size; ++cmdIndex)
@@ -559,15 +559,15 @@ static void TestPrepassStructure()
     ImGui::End();
 
     ImDrawData* drawData = RunFrame(0);
-    TEST_CHECK(drawData != nullptr && drawData->CmdListsCount > 0);
-    if (drawData == nullptr || drawData->CmdListsCount == 0)
+    TEST_CHECK(drawData != nullptr && drawData->CmdLists.Size > 0);
+    if (drawData == nullptr || drawData->CmdLists.Size == 0)
         return;
 
     int callbackCommands = 0;
     int resetCommands = 0;
     int slugVerticesInGeometry = 0;
     int thirdPartyCallbacks = 0;
-    for (int listIndex = 0; listIndex < drawData->CmdListsCount; ++listIndex)
+    for (int listIndex = 0; listIndex < drawData->CmdLists.Size; ++listIndex)
     {
         const ImDrawList* list = drawData->CmdLists[listIndex];
         TEST_CHECK(HasCallbackResetPairs(list, resetCallback));
@@ -593,7 +593,7 @@ static void TestPrepassStructure()
     Statistics stats;
     ImSlug::GetStatistics(&stats);
     std::printf("  command lists %d, batches %u, instances %u, dropped %u, bounds mismatches %u\n",
-                drawData->CmdListsCount, stats.LiveBatches, stats.Instances, stats.DroppedRuns, stats.BoundsMismatches);
+                drawData->CmdLists.Size, stats.LiveBatches, stats.Instances, stats.DroppedRuns, stats.BoundsMismatches);
     TEST_CHECK(stats.Instances > 30);
     TEST_CHECK(stats.DroppedRuns == 0);
     TEST_CHECK(stats.BoundsMismatches == 0);
@@ -1007,8 +1007,8 @@ static void TestCommandScratchGrowth()
     }
     ImGui::End();
     ImDrawData* drawData = RunFrame(60);
-    TEST_CHECK(drawData != nullptr && drawData->CmdListsCount > 0);
-    if (drawData == nullptr || drawData->CmdListsCount == 0)
+    TEST_CHECK(drawData != nullptr && drawData->CmdLists.Size > 0);
+    if (drawData == nullptr || drawData->CmdLists.Size == 0)
         return;
 
     const ImDrawList* list = drawData->CmdLists[0];
@@ -1182,8 +1182,8 @@ static void TestGracefulFallbacks()
         g_FakeCapacity = 0;  // every reservation fails
         ImDrawData* drawData = RunFrame(62);
         g_FakeCapacity = kFakeCapacity;
-        TEST_CHECK(drawData != nullptr && drawData->CmdListsCount > 0);
-        if (drawData != nullptr && drawData->CmdListsCount > 0)
+        TEST_CHECK(drawData != nullptr && drawData->CmdLists.Size > 0);
+        if (drawData != nullptr && drawData->CmdLists.Size > 0)
         {
             const ImDrawList* list = drawData->CmdLists[0];
             Statistics stats;

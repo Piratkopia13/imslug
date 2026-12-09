@@ -34,6 +34,27 @@ option(IMSLUG_BUILD_TOOLS    "Build the offline tools (imslug_gen)" ON)
 option(IMSLUG_TTF_PARSER     "Build the runtime TTF outline parser (stb_truetype; OFF = packed .imslug assets only)" ON)
 option(IMSLUG_WCHAR32        "Define IMGUI_USE_WCHAR32 across the build (32-bit ImWchar; required for non-BMP emoji)" ON)
 option(IMSLUG_STATIC_CRT     "MSVC only: link the C runtime statically (/MT) so executables run without the VC++ redistributable" OFF)
+option(IMSLUG_IMGUI_HEADERS_ONLY
+    "Compile against an externally built Dear ImGui: use IMSLUG_IMGUI_DIR headers only and do not build imslug_imgui" OFF)
+option(IMSLUG_VULKAN_IMGUI_BACKEND
+    "Build the stock imgui_impl_vulkan adapter and the ImGui-facing Vulkan C API (imslug_impl_vulkan_*)" ON)
+set(IMSLUG_IMGUI_EXTRA_DEFINES "" CACHE STRING
+    "Extra semicolon-separated defines for every imslug/Dear ImGui compile (e.g. IMGUI_DISABLE_OBSOLETE_FUNCTIONS=1)")
+
+# Headers-only builds leave the Dear ImGui symbols to an external target, so
+# imslug's own executables cannot link. Disable them instead of failing at
+# link time (a bindings build only needs the libraries).
+if(IMSLUG_IMGUI_HEADERS_ONLY)
+    if(IMSLUG_BUILD_TESTS OR IMSLUG_BUILD_EXAMPLES OR IMSLUG_BUILD_C_EXAMPLE OR IMSLUG_BUILD_TOOLS)
+        message(STATUS
+            "imslug: headers-only mode disables tests/examples/C example/tools "
+            "(the external Dear ImGui build owns the symbols)")
+        set(IMSLUG_BUILD_TESTS OFF)
+        set(IMSLUG_BUILD_EXAMPLES OFF)
+        set(IMSLUG_BUILD_C_EXAMPLE OFF)
+        set(IMSLUG_BUILD_TOOLS OFF)
+    endif()
+endif()
 
 # WebGPU backend module (browser builds: Emscripten's --use-port=emdawnwebgpu
 # provides <webgpu/webgpu.h>). Default ON under Emscripten, OFF elsewhere: a
@@ -154,8 +175,36 @@ endif()
 # Dear ImGui as a link target: the provided package target when available, or
 # our own target compiled from the checkout with third-party warning settings.
 # IMSLUG_IMGUI_TARGET is what every imslug target links.
+#
+# IMSLUG_IMGUI_HEADERS_ONLY skips compiling the archive: an external build (for
+# example dear-imgui-sys in a Rust binary) owns the Dear ImGui symbols, and
+# imslug only compiles against the matching headers. Extra defines from that
+# build (DEP_DEAR_IMGUI_DEFINE_*) ride in through IMSLUG_IMGUI_EXTRA_DEFINES so
+# every translation unit sees the same ABI.
 set(IMSLUG_IMGUI_TARGET "")
-if(IMSLUG_IMGUI_LINK_TARGET)
+if(IMSLUG_IMGUI_HEADERS_ONLY)
+    if(IMSLUG_IMGUI_LINK_TARGET)
+        message(FATAL_ERROR
+            "IMSLUG_IMGUI_HEADERS_ONLY=ON cannot use find_package(imgui) (${IMSLUG_IMGUI_LINK_TARGET}): "
+            "set IMSLUG_IMGUI_DIR to the exact Dear ImGui headers the external build compiled.")
+    endif()
+    if(NOT IMSLUG_IMGUI_SOURCE_DIR)
+        message(FATAL_ERROR "IMSLUG_IMGUI_HEADERS_ONLY=ON requires IMSLUG_IMGUI_DIR=<Dear ImGui checkout>.")
+    endif()
+    add_library(imslug_imgui_headers INTERFACE)
+    target_include_directories(imslug_imgui_headers SYSTEM INTERFACE
+        "${IMSLUG_IMGUI_SOURCE_DIR}"
+        "${IMSLUG_IMGUI_SOURCE_DIR}/backends"
+        "${IMSLUG_IMGUI_SOURCE_DIR}/misc/cpp")
+    if(IMSLUG_WCHAR32)
+        target_compile_definitions(imslug_imgui_headers INTERFACE IMGUI_USE_WCHAR32)
+    endif()
+    if(IMSLUG_IMGUI_EXTRA_DEFINES)
+        target_compile_definitions(imslug_imgui_headers INTERFACE ${IMSLUG_IMGUI_EXTRA_DEFINES})
+    endif()
+    set(IMSLUG_IMGUI_TARGET imslug_imgui_headers)
+    message(STATUS "imslug: Dear ImGui headers-only mode (external build owns the symbols)")
+elseif(IMSLUG_IMGUI_LINK_TARGET)
     set(IMSLUG_IMGUI_TARGET ${IMSLUG_IMGUI_LINK_TARGET})
 elseif(IMSLUG_IMGUI_SOURCE_DIR)
     add_library(imslug_imgui STATIC
@@ -181,6 +230,9 @@ elseif(IMSLUG_IMGUI_SOURCE_DIR)
         # target linking Dear ImGui here - and a consumer linking imslug -
         # uses the same width.
         target_compile_definitions(imslug_imgui PUBLIC IMGUI_USE_WCHAR32)
+    endif()
+    if(IMSLUG_IMGUI_EXTRA_DEFINES)
+        target_compile_definitions(imslug_imgui PUBLIC ${IMSLUG_IMGUI_EXTRA_DEFINES})
     endif()
     set(IMSLUG_IMGUI_TARGET imslug_imgui)
 else()
@@ -251,6 +303,9 @@ else()
     target_compile_definitions(imslug PUBLIC IMSLUG_NO_STBTT=1)
     message(STATUS "imslug: TTF parser disabled (IMSLUG_TTF_PARSER=OFF) - packed .imslug assets only")
 endif()
+if(IMSLUG_IMGUI_EXTRA_DEFINES)
+    target_compile_definitions(imslug PUBLIC ${IMSLUG_IMGUI_EXTRA_DEFINES})
+endif()
 target_link_libraries(imslug PUBLIC ${IMSLUG_IMGUI_TARGET})
 
 # ---------------------------------------------------------------------------
@@ -270,27 +325,33 @@ endif()
 # ---------------------------------------------------------------------------
 if(IMSLUG_BACKEND_VULKAN)
     if(IMSLUG_HAVE_VULKAN)
-        # Dear ImGui's Vulkan renderer backend (third-party): the ImGui adapter
-        # in imslug_vulkan calls ImGui_ImplVulkan_RenderDrawData, so it is linked
-        # together with the module (and reused by the examples).
-        add_library(imslug_imgui_vulkan_backend STATIC
-            "${IMSLUG_IMGUI_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp")
-        set_target_properties(imslug_imgui_vulkan_backend PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-        target_link_libraries(imslug_imgui_vulkan_backend PUBLIC ${IMSLUG_IMGUI_TARGET})
-        if(TARGET Vulkan::Vulkan)
-            target_link_libraries(imslug_imgui_vulkan_backend PUBLIC Vulkan::Vulkan)
+        if(IMSLUG_VULKAN_IMGUI_BACKEND)
+            # Dear ImGui's Vulkan renderer backend (third-party): the ImGui
+            # adapter in imslug_vulkan calls ImGui_ImplVulkan_RenderDrawData, so
+            # it is linked together with the module (and reused by the examples).
+            add_library(imslug_imgui_vulkan_backend STATIC
+                "${IMSLUG_IMGUI_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp")
+            set_target_properties(imslug_imgui_vulkan_backend PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+            target_link_libraries(imslug_imgui_vulkan_backend PUBLIC ${IMSLUG_IMGUI_TARGET})
+            if(TARGET Vulkan::Vulkan)
+                target_link_libraries(imslug_imgui_vulkan_backend PUBLIC Vulkan::Vulkan)
+            else()
+                target_include_directories(imslug_imgui_vulkan_backend PUBLIC ${Vulkan_INCLUDE_DIRS})
+            endif()
+            if(MSVC)
+                target_compile_options(imslug_imgui_vulkan_backend PRIVATE /w)
+            else()
+                target_compile_options(imslug_imgui_vulkan_backend PRIVATE -w)
+            endif()
         else()
-            target_include_directories(imslug_imgui_vulkan_backend PUBLIC ${Vulkan_INCLUDE_DIRS})
-        endif()
-        if(MSVC)
-            target_compile_options(imslug_imgui_vulkan_backend PRIVATE /w)
-        else()
-            target_compile_options(imslug_imgui_vulkan_backend PRIVATE -w)
+            message(STATUS
+                "imslug: Vulkan ImGui adapter disabled (IMSLUG_VULKAN_IMGUI_BACKEND=OFF); "
+                "standalone imslug_vulkan_* only")
         endif()
 
-        # Standalone Vulkan rendering core + ImGui adapter + the C
-        # Vulkan mirror: reused by the examples, the golden harness and
-        # the integration tests.
+        # Standalone Vulkan rendering core + optional ImGui adapter + the C
+        # Vulkan mirror: reused by the examples, the golden harness and the
+        # integration tests.
         add_library(imslug_vulkan STATIC
             backends/imslug_impl_vulkan.cpp
             backends/imslug_impl_vulkan.h
@@ -300,7 +361,17 @@ if(IMSLUG_BACKEND_VULKAN)
         target_include_directories(imslug_vulkan PUBLIC
             "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/backends>"
             PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
-        target_link_libraries(imslug_vulkan PUBLIC imslug imslug_imgui_vulkan_backend)
+        if(TARGET Vulkan::Vulkan)
+            target_link_libraries(imslug_vulkan PUBLIC Vulkan::Vulkan)
+        else()
+            target_include_directories(imslug_vulkan PUBLIC ${Vulkan_INCLUDE_DIRS})
+        endif()
+        if(IMSLUG_VULKAN_IMGUI_BACKEND)
+            target_link_libraries(imslug_vulkan PUBLIC imslug imslug_imgui_vulkan_backend)
+        else()
+            target_compile_definitions(imslug_vulkan PUBLIC IMSLUG_NO_IMGUI_VULKAN_BACKEND=1)
+            target_link_libraries(imslug_vulkan PUBLIC imslug)
+        endif()
     else()
         add_library(imslug_vulkan INTERFACE)
         target_link_libraries(imslug_vulkan INTERFACE imslug)
@@ -441,7 +512,7 @@ if((IMSLUG_BUILD_EXAMPLES OR (IMSLUG_BUILD_TESTS AND IMSLUG_BACKEND_OPENGL3)) AN
             target_compile_options(imslug_imgui_demo PRIVATE -w)
         endif()
 
-        if(IMSLUG_HAVE_VULKAN AND IMSLUG_BACKEND_VULKAN)
+        if(IMSLUG_HAVE_VULKAN AND IMSLUG_BACKEND_VULKAN AND IMSLUG_VULKAN_IMGUI_BACKEND)
             add_executable(imslug_example_glfw_vulkan
                 example/common/example_app.cpp
                 example/common/example_app.h
@@ -646,9 +717,15 @@ if(IMSLUG_BUILD_C_EXAMPLE)
         endif()
         add_test(NAME imslug_c_example COMMAND imslug_example_c)
         if(IMSLUG_HAVE_VULKAN AND IMSLUG_BACKEND_VULKAN)
-            # Full offscreen frame; skips (77) without a usable Vulkan device.
-            add_test(NAME imslug_c_example_vulkan COMMAND imslug_example_c --vulkan)
-            set_tests_properties(imslug_c_example_vulkan PROPERTIES SKIP_RETURN_CODE 77)
+            # Full offscreen frames; skip (77) without a usable Vulkan device.
+            # --vulkan uses the stock ImGui backend + adapter (when built);
+            # --vulkan-standalone drives imslug_vulkan_* + imslug_set_render_io.
+            add_test(NAME imslug_c_example_vulkan_standalone COMMAND imslug_example_c --vulkan-standalone)
+            set_tests_properties(imslug_c_example_vulkan_standalone PROPERTIES SKIP_RETURN_CODE 77)
+            if(IMSLUG_VULKAN_IMGUI_BACKEND)
+                add_test(NAME imslug_c_example_vulkan COMMAND imslug_example_c --vulkan)
+                set_tests_properties(imslug_c_example_vulkan PROPERTIES SKIP_RETURN_CODE 77)
+            endif()
         endif()
     endif()
 endif()

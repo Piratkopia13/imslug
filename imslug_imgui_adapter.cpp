@@ -448,6 +448,11 @@ namespace ImSlug
     // -------------------------------------------------------------------------
     // Adapter interface (imslug_imgui_adapter.h)
     // -------------------------------------------------------------------------
+    const ImFontLoader* ImSlugAdapterGetFontLoader()
+    {
+        return GetSlugFontLoader();
+    }
+
     void ImSlugAdapterPrepareFontConfig(ImFontConfig* cfg)
     {
         IM_ASSERT(cfg != nullptr);

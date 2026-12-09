@@ -256,7 +256,7 @@ namespace
     {
         DrawStats stats;
         const ImDrawCallback reset = ImGui::GetPlatformIO().DrawCallback_ResetRenderState;
-        for (int listIndex = 0; listIndex < drawData->CmdListsCount; ++listIndex)
+        for (int listIndex = 0; listIndex < drawData->CmdLists.Size; ++listIndex)
         {
             const ImDrawList* list = drawData->CmdLists[listIndex];
             for (int i = 0; i < list->CmdBuffer.Size; ++i)

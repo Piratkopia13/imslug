@@ -11,12 +11,25 @@
 #include "imslug.h"  // canonical C++ API (defines the version macros, imgui.h)
 
 #include "imslug_c.h"
-#include "imslug_packed.h"  // packed-asset validation entry points
+#include "imslug_imgui_adapter.h"  // font-loader interop
+#include "imslug_packed.h"         // packed-asset validation entry points
+
+#include <string.h>
 
 // The C mirror is ABI-pinned by tests/test_c_api.cpp; these asserts keep the
 // implementation honest even in TUs that do not build the tests.
 static_assert(sizeof(imslug_config) == 6 * sizeof(uint32_t), "C ABI: imslug_config is a fixed-size POD");
 static_assert(sizeof(imslug_statistics) == 6 * sizeof(uint32_t), "C ABI: imslug_statistics is a fixed-size POD");
+static_assert(sizeof(imslug_batch) == 32, "C ABI: imslug_batch is a fixed-size POD");
+static_assert(sizeof(imslug_batch) == sizeof(ImSlug::ImSlugBatch), "C ABI: imslug_batch mirrors ImSlugBatch");
+static_assert(offsetof(imslug_batch, Magic) == 0, "C ABI: imslug_batch layout changed");
+static_assert(offsetof(imslug_batch, FrameIndex) == 4, "C ABI: imslug_batch layout changed");
+static_assert(offsetof(imslug_batch, FirstInstance) == 8, "C ABI: imslug_batch layout changed");
+static_assert(offsetof(imslug_batch, InstanceCount) == 12, "C ABI: imslug_batch layout changed");
+static_assert(offsetof(imslug_batch, ClipMinX) == 16, "C ABI: imslug_batch layout changed");
+static_assert(offsetof(imslug_batch, ClipMaxY) == 28, "C ABI: imslug_batch layout changed");
+static_assert(offsetof(imslug_batch, Magic) == offsetof(ImSlug::ImSlugBatch, Magic), "C ABI: batch layout drift");
+static_assert(offsetof(imslug_batch, ClipMaxY) == offsetof(ImSlug::ImSlugBatch, ClipMaxY), "C ABI: batch layout drift");
 
 namespace
 {
@@ -41,6 +54,43 @@ namespace
         cpp.EnableColorFonts = CppBool(config.EnableColorFonts);
         return cpp;
     }
+
+    // -----------------------------------------------------------------------
+    // Custom RenderIO registration
+    // -----------------------------------------------------------------------
+    // ImSlugRenderIO has no user-data pointer, so the C mirror keeps the
+    // caller's struct and forwards through these static trampolines. One
+    // registration per process (last registration wins), matching the core.
+    imslug_render_io g_CImplRenderIO;
+    char g_CImplRenderIOName[64];
+
+    uint32_t CImplGetFrameIndex()
+    {
+        return g_CImplRenderIO.GetFrameIndex(g_CImplRenderIO.UserData);
+    }
+
+    ImSlug::ImSlugGlyphInstance* CImplReserveInstances(uint32_t count, uint32_t* outFirstInstance)
+    {
+        return (ImSlug::ImSlugGlyphInstance*)g_CImplRenderIO.ReserveInstances(g_CImplRenderIO.UserData, count,
+                                                                              outFirstInstance);
+    }
+
+    void CImplDrawBatch(const ImSlug::ImSlugBatch* batch)
+    {
+        imslug_batch cBatch;
+        cBatch.Magic = batch->Magic;
+        cBatch.FrameIndex = batch->FrameIndex;
+        cBatch.FirstInstance = batch->FirstInstance;
+        cBatch.InstanceCount = batch->InstanceCount;
+        cBatch.ClipMinX = batch->ClipMinX;
+        cBatch.ClipMinY = batch->ClipMinY;
+        cBatch.ClipMaxX = batch->ClipMaxX;
+        cBatch.ClipMaxY = batch->ClipMaxY;
+        g_CImplRenderIO.DrawBatch(g_CImplRenderIO.UserData, &cBatch);
+    }
+
+    const ImSlug::ImSlugRenderIO g_CImplTrampoline = { "imslug-c", CImplGetFrameIndex, CImplReserveInstances,
+                                                       CImplDrawBatch };
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -119,6 +169,52 @@ int imslug_is_packed_font_data(const void* data, int data_size)
 int imslug_validate_packed_font_data(const void* data, int data_size, char* error_message, int error_message_capacity)
 {
     return CBool(ImSlug::ImSlugValidatePackedMemory(data, data_size, nullptr, error_message, error_message_capacity));
+}
+
+// ---------------------------------------------------------------------------
+// Custom renderer registration
+// ---------------------------------------------------------------------------
+imslug_pools* imslug_get_pools(void)
+{
+    return (imslug_pools*)ImSlug::ImSlugGetPools();
+}
+
+int imslug_set_render_io(const imslug_render_io* render_io)
+{
+    if (render_io == nullptr)
+    {
+        ImSlug::ImSlugSetRenderIO(nullptr);
+        g_CImplRenderIO = imslug_render_io();
+        return 1;
+    }
+
+    if (render_io->Name == nullptr || render_io->GetFrameIndex == nullptr || render_io->ReserveInstances == nullptr ||
+        render_io->DrawBatch == nullptr)
+        return 0;
+
+    g_CImplRenderIO = *render_io;
+    size_t nameLength = 0;
+    while (render_io->Name[nameLength] != '\0' && nameLength + 1 < sizeof(g_CImplRenderIOName))
+        ++nameLength;
+    memcpy(g_CImplRenderIOName, render_io->Name, nameLength);
+    g_CImplRenderIOName[nameLength] = '\0';
+    g_CImplRenderIO.Name = g_CImplRenderIOName;
+    ImSlug::ImSlugSetRenderIO(&g_CImplTrampoline);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Font loader interop
+// ---------------------------------------------------------------------------
+const ImFontLoader* imslug_get_font_loader(void)
+{
+    return (const ImFontLoader*)ImSlug::ImSlugAdapterGetFontLoader();
+}
+
+void imslug_prepare_font_config(ImFontConfig* font_config)
+{
+    if (font_config != nullptr)
+        ImSlug::ImSlugAdapterPrepareFontConfig(font_config);
 }
 
 // ---------------------------------------------------------------------------

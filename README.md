@@ -207,8 +207,10 @@ fonts, perf scene) remain visible. Debug overlay toggles are F1/F2/F3 and
 `--screenshot <file.ppm> [scene] [dpi_scale]` captures offscreen frames.
 
 C and Rust consumers use the `extern "C"` mirror (`imslug_c.h`) instead of the
-C++ API; `example/c/` is a pure-C11 example (CPU smoke, plus a headless Vulkan
-frame with `--vulkan`) and `imslug-rs` is a sibling wrapper crate. Conventions,
+C++ API; `example/c/` is a pure-C11 example (CPU smoke, plus headless Vulkan
+frames with `--vulkan` or `--vulkan-standalone`) and `imslug-rs` is a sibling
+wrapper crate with a `dear-imgui-rs`/`dear-imgui-ash` bridge and a headless
+parity suite. Conventions,
 ownership rules and the binding status live in
 [`docs/BINDINGS.md`](docs/BINDINGS.md).
 

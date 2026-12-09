@@ -74,6 +74,9 @@ the demo window are built only with `IMSLUG_BUILD_EXAMPLES=ON`
 | `IMSLUG_BUILD_TOOLS` | `ON` | Build the `imslug_gen` offline generator (needs the TTF parser). |
 | `IMSLUG_TTF_PARSER` | `ON` | Runtime stb_truetype outline parser; `OFF` = packed `.imslug` assets only (§7). |
 | `IMSLUG_IMGUI_DIR` / `IMSLUG_IMGUI_TAG` | empty / `v1.92.9b` | Use a local ImGui checkout / pick the fetched tag. |
+| `IMSLUG_IMGUI_HEADERS_ONLY` | `OFF` | Compile against `IMSLUG_IMGUI_DIR` headers only; an external build (e.g. `dear-imgui-sys`) owns the Dear ImGui symbols. Requires `IMSLUG_IMGUI_DIR`. |
+| `IMSLUG_VULKAN_IMGUI_BACKEND` | `ON` | Build the stock `imgui_impl_vulkan` adapter and `imslug_impl_vulkan_*`. `OFF` hides those declarations (`IMSLUG_NO_IMGUI_VULKAN_BACKEND`) and leaves the standalone `imslug_vulkan_*` core. |
+| `IMSLUG_IMGUI_EXTRA_DEFINES` | empty | Semicolon-separated extra defines applied to imslug and the ImGui TUs (e.g. `IMGUI_DISABLE_OBSOLETE_FUNCTIONS=1`). `imslug-rs` forwards `DEP_DEAR_IMGUI_DEFINE_*` here. |
 | `IMSLUG_GLFW_DIR` / `IMSLUG_GLFW_TAG` | empty / `3.4` | Same for GLFW (examples and OpenGL golden tests). |
 
 A consumer that does not want imslug's tests or tools in its build can turn
@@ -168,6 +171,14 @@ ImSlug_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd, pipeline);
   the next frame (doubling, at least to the observed demand, capped at 8x the
   default) so the text comes back. A nonzero `Config::MaxInstancesPerFrame` is a
   fixed hard cap: nothing grows and the warning asks you to raise it.
+
+A renderer that does not use the stock ImGui Vulkan backend drives the same
+sequence through the standalone core: `imslug_vulkan_upload_pools(cmd, pools,
+frame_index)` instead of `ImSlug_ImplVulkan_UploadPools`, the pre-pass as
+usual, then its own command walk that calls `imslug_draw_callback` for every
+callback command (the reset-render-state command has no payload). See
+[`BINDINGS.md`](BINDINGS.md#minimal-c-integration) and the `imslug-rs`
+crate for a worked example.
 
 ## 5. Registering fonts
 
@@ -403,4 +414,57 @@ igDestroyContext(NULL);
   state (active program, texture units 0/1/2, VAO, VBO, blend func/equation,
   cull face, depth test, and scissor test). Blend mode uses straight-alpha
   `glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`.
+
+## 15. Rust (`imslug-rs`) — `dear-imgui-rs` + `dear-imgui-ash`
+
+The sibling crate (`../imslug-rs`) is the supported Rust integration. Pin
+`dear-imgui-rs` / `dear-imgui-sys` / `dear-imgui-ash` at `0.20.0` (Dear ImGui
+`v1.92.9b`; `dear-imgui-sys` vendors the docking branch of the same version
+imslug pins). The crate builds imslug with
+`IMSLUG_IMGUI_HEADERS_ONLY=ON` against `dear-imgui-sys`'s headers and forwards
+its `DEP_DEAR_IMGUI_DEFINE_*` values, so only `dear-imgui-sys` compiles Dear
+ImGui.
+
+```rust
+use dear_imgui_rs::Context;
+use imslug::dear_imgui_ash::{add_font_from_file_ttf, SlugAshBridge};
+use imslug::vulkan::VulkanInitInfo;
+
+let mut ctx = Context::create();
+let mut renderer = /* AshRenderer, created with &mut ctx */;
+assert!(imslug::init(imslug::config_default()));
+let mut bridge = SlugAshBridge::new(&VulkanInitInfo { /* ... */ })?;
+let font = add_font_from_file_ttf(&ctx, "fonts/Inter.ttf", 18.0).expect("font");
+
+// per frame:
+let pending = ctx.begin_frame().render(renderer.renderer_consumer()?);
+let (frame, retired, prepared) = bridge.prepare_and_upload(cmd, pending, &mut renderer)?;
+// ... begin the render pass ...
+bridge.cmd_draw(cmd, &mut renderer, frame, prepared)?;
+// ... end the render pass, submit, wait; then:
+if let Some(batch) = retired {
+    renderer.wait_for_texture_retirements(batch)?;
+}
+```
+
+`prepare_and_upload` runs `AshRenderer::prepare_frame`, uploads the dirty pool
+rows and runs the imslug pre-pass; `cmd_draw` wraps `AshRenderer::cmd_draw` in
+the `RenderIO` scope. `dear-imgui-ash` already executes the callback and
+reset-render-state commands and binds a dynamic viewport matching
+`DisplaySize * FramebufferScale`, so the Slug draws land in the right place at
+any DPI.
+
+Tests (headless; lavapipe in CI):
+
+```sh
+cd ../imslug-rs
+cargo test --features dear-imgui-ash
+IMSLUG_REQUIRE_VULKAN=1 cargo test --features dear-imgui-ash --test vulkan_render
+```
+
+The parity suite compares Slug vs stock atlas with the same budgets as
+`tests/golden/test_imgui_golden_vulkan.cpp` (1 px ink mask, mean/edge/structural
+limits) for both Vulkan paths at 1x/2x/3x. Limits: one RenderIO per process, the
+bridge is synchronous and single-threaded, and multi-viewport secondary
+viewports remain deferred (§9).
 

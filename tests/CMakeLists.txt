@@ -148,7 +148,10 @@ endif()
 # they run on lavapipe in CI; the comparison arbiter is the CPU rasterizer,
 # not a committed image. SKIP_RETURN_CODE 77 = no usable Vulkan device.
 # ---------------------------------------------------------------------------
-if(IMSLUG_HAVE_VULKAN)
+if(IMSLUG_HAVE_VULKAN AND NOT IMSLUG_VULKAN_IMGUI_BACKEND)
+    message(STATUS "imslug tests: adapter-dependent Vulkan goldens skipped (IMSLUG_VULKAN_IMGUI_BACKEND=OFF)")
+endif()
+if(IMSLUG_HAVE_VULKAN AND IMSLUG_VULKAN_IMGUI_BACKEND)
     set(IMSLUG_GOLDEN_OUT_DIR "${CMAKE_BINARY_DIR}/golden")
     file(MAKE_DIRECTORY "${IMSLUG_GOLDEN_OUT_DIR}")
 
@@ -230,7 +233,7 @@ if(IMSLUG_HAVE_VULKAN)
     endif()
 
     set_tests_properties(imslug_golden imslug_golden_dynamic PROPERTIES SKIP_RETURN_CODE 77)
-else()
+elseif(NOT IMSLUG_HAVE_VULKAN)
     message(STATUS "imslug tests: Vulkan golden-image tests skipped (Vulkan not found)")
 endif()
 

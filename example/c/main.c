@@ -518,6 +518,7 @@ static void ExVkDestroy(ex_vk_state* state)
     memset(state, 0, sizeof(*state));
 }
 
+#if !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
 static int ExVkRenderFrame(ex_vk_state* state, ImDrawData* draw_data, int readback)
 {
     vkResetCommandBuffer(state->CommandBuffer, 0);
@@ -573,6 +574,171 @@ static int ExVkRenderFrame(ex_vk_state* state, ImDrawData* draw_data, int readba
     vkResetFences(state->Device, 1, &state->Fence);
     return 1;
 }
+#endif  // !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
+
+static int ExVkRenderFrameAdapter(ex_vk_state* state, ImDrawData* draw_data, int readback)
+{
+#if defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
+    (void)state;
+    (void)draw_data;
+    (void)readback;
+    return 0;  // the adapter is not built; --vulkan-standalone is the path
+#else
+    return ExVkRenderFrame(state, draw_data, readback);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Standalone renderer (no stock ImGui Vulkan backend): the example registers a
+// RenderIO and runs the Slug draws itself through imslug_vulkan_*.
+// ---------------------------------------------------------------------------
+typedef struct ex_render_io
+{
+    VkCommandBuffer Cmd;
+    VkRenderPass RenderPass;
+    uint32_t Subpass;
+    uint32_t FrameIndex;
+    float DisplayPosX, DisplayPosY;
+    float DisplaySizeX, DisplaySizeY;
+    float FramebufferScaleX, FramebufferScaleY;
+    uint32_t DebugFlags;
+} ex_render_io;
+
+static ex_render_io g_render_io;
+
+static uint32_t ExRenderIoGetFrameIndex(void* user_data)
+{
+    return ((ex_render_io*)user_data)->FrameIndex;
+}
+
+static imslug_glyph_instance* ExRenderIoReserveInstances(void* user_data, uint32_t count, uint32_t* out_first_instance)
+{
+    (void)user_data;
+    return imslug_vulkan_reserve_instances(count, out_first_instance);
+}
+
+static void ExRenderIoDrawBatch(void* user_data, const imslug_batch* batch)
+{
+    ex_render_io* state = (ex_render_io*)user_data;
+    if (state == NULL || batch == NULL || batch->InstanceCount == 0 || state->Cmd == VK_NULL_HANDLE)
+        return;
+
+    const float framebuffer_width = state->DisplaySizeX * state->FramebufferScaleX;
+    const float framebuffer_height = state->DisplaySizeY * state->FramebufferScaleY;
+    float clip_min_x = (batch->ClipMinX - state->DisplayPosX) * state->FramebufferScaleX;
+    float clip_min_y = (batch->ClipMinY - state->DisplayPosY) * state->FramebufferScaleY;
+    float clip_max_x = (batch->ClipMaxX - state->DisplayPosX) * state->FramebufferScaleX;
+    float clip_max_y = (batch->ClipMaxY - state->DisplayPosY) * state->FramebufferScaleY;
+    if (clip_min_x < 0.0f)
+        clip_min_x = 0.0f;
+    if (clip_min_y < 0.0f)
+        clip_min_y = 0.0f;
+    if (clip_max_x > framebuffer_width)
+        clip_max_x = framebuffer_width;
+    if (clip_max_y > framebuffer_height)
+        clip_max_y = framebuffer_height;
+    if (clip_max_x <= clip_min_x || clip_max_y <= clip_min_y)
+        return;
+
+    imslug_vulkan_draw_info draw = imslug_vulkan_draw_info_default();
+    draw.FrameIndex = batch->FrameIndex;
+    draw.RenderPass = state->RenderPass;
+    draw.Subpass = state->Subpass;
+    draw.FirstInstance = batch->FirstInstance;
+    draw.InstanceCount = batch->InstanceCount;
+    imslug_vulkan_build_ortho_mvp(state->DisplayPosX, state->DisplayPosY, state->DisplaySizeX, state->DisplaySizeY,
+                                  draw.MVP);
+    draw.ViewportWidth = framebuffer_width;
+    draw.ViewportHeight = framebuffer_height;
+    draw.Scissor.offset.x = (int32_t)clip_min_x;
+    draw.Scissor.offset.y = (int32_t)clip_min_y;
+    draw.Scissor.extent.width = (uint32_t)(clip_max_x - clip_min_x);
+    draw.Scissor.extent.height = (uint32_t)(clip_max_y - clip_min_y);
+    draw.DebugFlags = state->DebugFlags;
+    imslug_vulkan_draw(state->Cmd, &draw);
+}
+
+static const imslug_render_io g_render_io_desc = { "c-example-standalone", &g_render_io, ExRenderIoGetFrameIndex,
+                                                   ExRenderIoReserveInstances, ExRenderIoDrawBatch };
+
+static int ExVkRenderFrameStandalone(ex_vk_state* state, ImDrawData* draw_data, uint32_t frame_index, int readback)
+{
+    vkResetCommandBuffer(state->CommandBuffer, 0);
+    VkCommandBufferBeginInfo begin_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(state->CommandBuffer, &begin_info) != VK_SUCCESS)
+        return 0;
+
+    ex_imgui_draw_geometry geometry;
+    ex_imgui_get_draw_geometry(&geometry);
+
+    g_render_io.Cmd = state->CommandBuffer;
+    g_render_io.RenderPass = state->RenderPass;
+    g_render_io.Subpass = 0;
+    g_render_io.FrameIndex = frame_index;
+    g_render_io.DisplayPosX = geometry.DisplayPosX;
+    g_render_io.DisplayPosY = geometry.DisplayPosY;
+    g_render_io.DisplaySizeX = geometry.DisplaySizeX;
+    g_render_io.DisplaySizeY = geometry.DisplaySizeY;
+    g_render_io.FramebufferScaleX = geometry.FramebufferScaleX;
+    g_render_io.FramebufferScaleY = geometry.FramebufferScaleY;
+    g_render_io.DebugFlags = 0;
+
+    // Upload pools and reserve this frame's ring slot before the pre-pass
+    // (ReserveInstances needs the slot selected).
+    if (!imslug_vulkan_upload_pools(state->CommandBuffer, imslug_get_pools(), frame_index))
+        return 0;
+    imslug_preprocess_draw_data(draw_data);
+
+    VkClearValue clear;
+    clear.color.float32[0] = 0.0f;
+    clear.color.float32[1] = 0.0f;
+    clear.color.float32[2] = 0.0f;
+    clear.color.float32[3] = 1.0f;
+    VkRenderPassBeginInfo pass_info = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    pass_info.renderPass = state->RenderPass;
+    pass_info.framebuffer = state->Framebuffer;
+    pass_info.renderArea.extent.width = state->Width;
+    pass_info.renderArea.extent.height = state->Height;
+    pass_info.clearValueCount = 1;
+    pass_info.pClearValues = &clear;
+    vkCmdBeginRenderPass(state->CommandBuffer, &pass_info, VK_SUBPASS_CONTENTS_INLINE);
+
+    VkViewport viewport = { 0.0f, 0.0f, (float)state->Width, (float)state->Height, 0.0f, 1.0f };
+    vkCmdSetViewport(state->CommandBuffer, 0, 1, &viewport);
+
+    // Minimal command walk: element draws are the stock atlas path (there is no
+    // atlas renderer in this mode); Slug callback commands run imslug's
+    // DrawBatch -> imslug_vulkan_draw.
+    ex_imgui_invoke_slug_callbacks();
+
+    vkCmdEndRenderPass(state->CommandBuffer);
+
+    if (readback)
+    {
+        VkBufferImageCopy copy = { 0 };
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        copy.imageSubresource.layerCount = 1;
+        copy.imageExtent.width = state->Width;
+        copy.imageExtent.height = state->Height;
+        copy.imageExtent.depth = 1;
+        vkCmdCopyImageToBuffer(state->CommandBuffer, state->Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               state->Readback, 1, &copy);
+    }
+
+    if (vkEndCommandBuffer(state->CommandBuffer) != VK_SUCCESS)
+        return 0;
+
+    VkSubmitInfo submit_info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &state->CommandBuffer;
+    if (vkQueueSubmit(state->Queue, 1, &submit_info, state->Fence) != VK_SUCCESS)
+        return 0;
+    if (vkWaitForFences(state->Device, 1, &state->Fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+        return 0;
+    vkResetFences(state->Device, 1, &state->Fence);
+    return 1;
+}
 
 static int ExVkWritePpm(const char* path, const uint8_t* pixels, uint32_t width, uint32_t height)
 {
@@ -589,10 +755,33 @@ static int ExVkWritePpm(const char* path, const uint8_t* pixels, uint32_t width,
     return 1;
 }
 
+// standalone == 0: stock ImGui Vulkan backend + the imslug adapter.
+// standalone == 1: no stock backend; a custom RenderIO drives imslug_vulkan_*.
 static int RunVulkan(const char* font_path, float font_size, const char* screenshot_path, uint32_t width,
-                     uint32_t height, int validation_requested)
+                     uint32_t height, int validation_requested, int standalone)
 {
-    printf("[c-example] mode: headless Vulkan frame (%ux%u)\n", width, height);
+    printf("[c-example] mode: headless Vulkan frame, %s renderer (%ux%u)\n",
+           standalone ? "standalone imslug_vulkan_*" : "stock ImGui adapter", width, height);
+
+#if defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
+    if (!standalone)
+    {
+        fprintf(stderr, "[c-example] --vulkan: this build has IMSLUG_VULKAN_IMGUI_BACKEND=OFF; "
+                        "use --vulkan-standalone\n");
+        return 2;
+    }
+#endif
+
+    int result = 1;
+    int core_initialized = 0;
+    int vulkan_initialized = 0;
+#if !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
+    int stock_backend_initialized = 0;
+    int imslug_adapter_initialized = 0;
+#endif
+    int render_io_registered = 0;
+    uint32_t ink_pixels = 0;
+    imslug_statistics stats = { 0 };
 
     ex_vk_state vk;
     memset(&vk, 0, sizeof(vk));
@@ -619,37 +808,46 @@ static int RunVulkan(const char* font_path, float font_size, const char* screens
         return 1;
     }
 
-    // Stock Dear ImGui Vulkan backend first, then the imslug modules (the
-    // documented order; the stock backend sets RendererHasTextures).
     ex_imgui_set_display_size((float)width, (float)height);
-    ex_imgui_vulkan_init_info imgui_info;
-    memset(&imgui_info, 0, sizeof(imgui_info));
-    imgui_info.Instance = vk.Instance;
-    imgui_info.PhysicalDevice = vk.PhysicalDevice;
-    imgui_info.Device = vk.Device;
-    imgui_info.QueueFamily = vk.QueueFamily;
-    imgui_info.Queue = vk.Queue;
-    imgui_info.MinImageCount = 2;
-    imgui_info.ImageCount = 2;
-    imgui_info.RenderPass = vk.RenderPass;
-    imgui_info.Subpass = 0;
-    imgui_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-    imgui_info.Allocator = NULL;
-    if (!ex_imgui_vulkan_init(&imgui_info))
+    if (!standalone)
     {
-        fprintf(stderr, "[c-example] FAIL: ex_imgui_vulkan_init\n");
-        ExVkDestroy(&vk);
-        return 1;
+#if !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
+        // Stock Dear ImGui Vulkan backend first (it sets RendererHasTextures and
+        // publishes the reset-render-state callback the adapter relies on).
+        ex_imgui_vulkan_init_info imgui_info;
+        memset(&imgui_info, 0, sizeof(imgui_info));
+        imgui_info.Instance = vk.Instance;
+        imgui_info.PhysicalDevice = vk.PhysicalDevice;
+        imgui_info.Device = vk.Device;
+        imgui_info.QueueFamily = vk.QueueFamily;
+        imgui_info.Queue = vk.Queue;
+        imgui_info.MinImageCount = 2;
+        imgui_info.ImageCount = 2;
+        imgui_info.RenderPass = vk.RenderPass;
+        imgui_info.Subpass = 0;
+        imgui_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+        imgui_info.Allocator = NULL;
+        if (!ex_imgui_vulkan_init(&imgui_info))
+        {
+            fprintf(stderr, "[c-example] FAIL: ex_imgui_vulkan_init\n");
+            goto done;
+        }
+        stock_backend_initialized = 1;
+#endif
+    }
+    else
+    {
+        // The standalone walker only needs the renderer flags and non-null
+        // reset callbacks; there is no stock backend to publish them.
+        ex_imgui_install_fake_renderer_hooks();
     }
 
-    const imslug_config config = imslug_config_default();
-    if (!imslug_init(config))
+    if (!imslug_init(imslug_config_default()))
     {
         fprintf(stderr, "[c-example] FAIL: imslug_init\n");
-        ex_imgui_vulkan_shutdown();
-        ExVkDestroy(&vk);
-        return 1;
+        goto done;
     }
+    core_initialized = 1;
 
     imslug_vulkan_init_info vulkan_info = imslug_vulkan_init_info_default();
     vulkan_info.PhysicalDevice = vk.PhysicalDevice;
@@ -660,24 +858,40 @@ static int RunVulkan(const char* font_path, float font_size, const char* screens
     vulkan_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     vulkan_info.RenderPass = vk.RenderPass;
     vulkan_info.Subpass = 0;
-    if (!imslug_impl_vulkan_init(vulkan_info))
+
+    if (standalone)
     {
-        fprintf(stderr, "[c-example] FAIL: imslug_impl_vulkan_init\n");
-        imslug_shutdown();
-        ex_imgui_vulkan_shutdown();
-        ExVkDestroy(&vk);
-        return 1;
+        if (!imslug_vulkan_init(&vulkan_info))
+        {
+            fprintf(stderr, "[c-example] FAIL: imslug_vulkan_init\n");
+            goto done;
+        }
+        vulkan_initialized = 1;
+        g_render_io = (ex_render_io) { 0 };
+        if (!imslug_set_render_io(&g_render_io_desc))
+        {
+            fprintf(stderr, "[c-example] FAIL: imslug_set_render_io\n");
+            goto done;
+        }
+        render_io_registered = 1;
+    }
+    else
+    {
+#if !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
+        if (!imslug_impl_vulkan_init(vulkan_info))
+        {
+            fprintf(stderr, "[c-example] FAIL: imslug_impl_vulkan_init\n");
+            goto done;
+        }
+        imslug_adapter_initialized = 1;
+#endif
     }
 
     ImFont* font = imslug_add_font_from_file_ttf(font_path, font_size, NULL, NULL);
     if (font == NULL || !imslug_is_registered(font))
     {
         fprintf(stderr, "[c-example] FAIL: adding Slug font '%s'\n", font_path);
-        imslug_impl_vulkan_shutdown();
-        imslug_shutdown();
-        ex_imgui_vulkan_shutdown();
-        ExVkDestroy(&vk);
-        return 1;
+        goto done;
     }
     ex_imgui_set_default_font(font);  // render the UI text through Slug
 
@@ -685,24 +899,24 @@ static int RunVulkan(const char* font_path, float font_size, const char* screens
     // lets the font atlas build/bake (mirrors the golden harness); only the
     // last frame is read back.
     const int kFrames = 3;
+    const uint32_t frames_in_flight = standalone ? imslug_vulkan_get_frames_in_flight() : 2u;
     for (int frame = 0; frame < kFrames; ++frame)
     {
         ex_imgui_new_frame(1.0f / 60.0f);
         ex_imgui_ui_text("imslug C API: Slug-rendered text (hello, world!)");
         ex_imgui_render();
         ImDrawData* draw_data = (ImDrawData*)ex_imgui_get_draw_data();
-        if (draw_data == NULL || !ExVkRenderFrame(&vk, draw_data, frame + 1 == kFrames))
+        const int readback = frame + 1 == kFrames;
+        const uint32_t frame_index = frames_in_flight != 0 ? ((uint32_t)frame % frames_in_flight) : 0u;
+        const int rendered = standalone ? ExVkRenderFrameStandalone(&vk, draw_data, frame_index, readback)
+                                        : ExVkRenderFrameAdapter(&vk, draw_data, readback);
+        if (draw_data == NULL || !rendered)
         {
             fprintf(stderr, "[c-example] FAIL: rendering frame %d\n", frame);
-            imslug_impl_vulkan_shutdown();
-            imslug_shutdown();
-            ex_imgui_vulkan_shutdown();
-            ExVkDestroy(&vk);
-            return 1;
+            goto done;
         }
     }
 
-    imslug_statistics stats;
     imslug_get_statistics(&stats);
 
     // Read back and count ink (the clear is black; text and chrome are not).
@@ -710,14 +924,9 @@ static int RunVulkan(const char* font_path, float font_size, const char* screens
     if (vkMapMemory(vk.Device, vk.ReadbackMemory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
     {
         fprintf(stderr, "[c-example] FAIL: vkMapMemory\n");
-        imslug_impl_vulkan_shutdown();
-        imslug_shutdown();
-        ex_imgui_vulkan_shutdown();
-        ExVkDestroy(&vk);
-        return 1;
+        goto done;
     }
     const uint8_t* pixels = (const uint8_t*)mapped;
-    uint32_t ink_pixels = 0;
     for (uint32_t i = 0; i < width * height; ++i)
         if (pixels[i * 4 + 0] > 64 || pixels[i * 4 + 1] > 64 || pixels[i * 4 + 2] > 64)
             ink_pixels++;
@@ -734,25 +943,37 @@ static int RunVulkan(const char* font_path, float font_size, const char* screens
     printf("[c-example] frame: %u Slug instance(s), %u batch(es), %u ink pixel(s), validation %d message(s) "
            "(%d error(s))\n",
            stats.Instances, stats.LiveBatches, ink_pixels, vk.ValidationMessages, vk.ValidationErrors);
-    const int validation_errors = vk.ValidationErrors;
-
-    imslug_impl_vulkan_shutdown();
-    imslug_shutdown();
-    ex_imgui_vulkan_shutdown();
-    ExVkDestroy(&vk);
 
     if (stats.Instances == 0 || ink_pixels == 0)
     {
         fprintf(stderr, "[c-example] FAIL: no Slug instances / no ink in the offscreen frame\n");
-        return 1;
+        goto done;
     }
-    if (validation_errors != 0)
+    if (vk.ValidationErrors != 0)
     {
-        fprintf(stderr, "[c-example] FAIL: %d Vulkan validation error(s)\n", validation_errors);
-        return 1;
+        fprintf(stderr, "[c-example] FAIL: %d Vulkan validation error(s)\n", vk.ValidationErrors);
+        goto done;
     }
     printf("[c-example] OK (version %s, num %u)\n", imslug_version_string(), imslug_version_num());
-    return 0;
+    result = 0;
+
+done:
+    if (render_io_registered)
+        imslug_set_render_io(NULL);
+    if (vulkan_initialized)
+        imslug_vulkan_shutdown();
+#if !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
+    if (imslug_adapter_initialized)
+        imslug_impl_vulkan_shutdown();  // owns its own Vulkan core init
+#endif
+    if (core_initialized)
+        imslug_shutdown();
+#if !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
+    if (stock_backend_initialized)
+        ex_imgui_vulkan_shutdown();
+#endif
+    ExVkDestroy(&vk);
+    return result;
 }
 #endif  // IMSLUG_C_EXAMPLE_VULKAN
 
@@ -773,6 +994,7 @@ int main(int argc, char** argv)
     float font_size = 18.0f;
     const char* screenshot_path = NULL;
     int use_vulkan = 0;
+    int vulkan_standalone = 0;
     int validation_requested = 1;
 
     for (int i = 1; i < argc; ++i)
@@ -783,14 +1005,19 @@ int main(int argc, char** argv)
             font_size = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--vulkan") == 0)
             use_vulkan = 1;
+        else if (strcmp(argv[i], "--vulkan-standalone") == 0)
+        {
+            use_vulkan = 1;
+            vulkan_standalone = 1;
+        }
         else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc)
             screenshot_path = argv[++i];
         else if (strcmp(argv[i], "--no-validation") == 0)
             validation_requested = 0;
         else if (strcmp(argv[i], "--help") == 0)
         {
-            printf("usage: imslug_example_c [--font <path>] [--size <px>] [--vulkan] [--screenshot <file.ppm>] "
-                   "[--no-validation]\n");
+            printf("usage: imslug_example_c [--font <path>] [--size <px>] [--vulkan | --vulkan-standalone] "
+                   "[--screenshot <file.ppm>] [--no-validation]\n");
             return 0;
         }
         else
@@ -811,7 +1038,7 @@ int main(int argc, char** argv)
     int result;
 #ifdef IMSLUG_C_EXAMPLE_VULKAN
     if (use_vulkan)
-        result = RunVulkan(font_path, font_size, screenshot_path, 1024, 640, validation_requested);
+        result = RunVulkan(font_path, font_size, screenshot_path, 1024, 640, validation_requested, vulkan_standalone);
     else
         result = RunCpuSmoke(font_path, font_size);
 #else

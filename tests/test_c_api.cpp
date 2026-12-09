@@ -40,6 +40,53 @@ namespace
                c.DroppedRuns == cpp.DroppedRuns && c.BoundsMismatches == cpp.BoundsMismatches &&
                c.ColorLayers == cpp.ColorLayers;
     }
+
+    // Custom RenderIO trampoline coverage: every callback observes UserData and
+    // the DispatchBatch step sees the batch the C struct promises.
+    struct FakeRenderIO
+    {
+        int FrameIndexCalls = 0;
+        int ReserveCalls = 0;
+        int DrawCalls = 0;
+        uint32_t LastFirstInstance = 0;
+        uint32_t LastInstanceCount = 0;
+        ImSlug::ImSlugGlyphInstance Instances[4096] = {};
+    };
+
+    FakeRenderIO g_FakeRenderIO;
+
+    uint32_t FakeGetFrameIndex(void* userData)
+    {
+        TEST_CHECK(userData == &g_FakeRenderIO);
+        g_FakeRenderIO.FrameIndexCalls++;
+        return 3;  // an arbitrary, in-range-for-the-fake slot
+    }
+
+    imslug_glyph_instance* FakeReserveInstances(void* userData, uint32_t count, uint32_t* outFirstInstance)
+    {
+        TEST_CHECK(userData == &g_FakeRenderIO);
+        TEST_CHECK(outFirstInstance != nullptr);
+        g_FakeRenderIO.ReserveCalls++;
+        *outFirstInstance = 0;
+        g_FakeRenderIO.LastInstanceCount = count;
+        return (imslug_glyph_instance*)g_FakeRenderIO.Instances;
+    }
+
+    void FakeDrawBatch(void* userData, const imslug_batch* batch)
+    {
+        TEST_CHECK(userData == &g_FakeRenderIO);
+        TEST_CHECK(batch != nullptr);
+        if (batch == nullptr)
+            return;
+        g_FakeRenderIO.DrawCalls++;
+        g_FakeRenderIO.LastFirstInstance = batch->FirstInstance;
+        g_FakeRenderIO.LastInstanceCount = batch->InstanceCount;
+        TEST_CHECK(batch->Magic == IMSLUG_BATCH_MAGIC);
+        TEST_CHECK(batch->FrameIndex == 3);
+        TEST_CHECK(batch->InstanceCount > 0);
+        TEST_CHECK(batch->ClipMaxX > batch->ClipMinX);
+        TEST_CHECK(batch->ClipMaxY > batch->ClipMinY);
+    }
 }  // namespace
 
 int main()
@@ -73,11 +120,27 @@ int main()
     // Safe calls without a context: no crash, documented values
     // -----------------------------------------------------------------------
     TEST_CHECK(imslug_is_registered(nullptr) == 0);
+    TEST_CHECK(imslug_get_pools() == nullptr);
     imslug_get_statistics(nullptr);
     imslug_new_frame();
     imslug_shutdown();
     imslug_preprocess_draw_data(nullptr);
     imslug_draw_callback(nullptr, nullptr);
+    imslug_prepare_font_config(nullptr);
+
+    // Font-loader interop: the C helper installs the same loader and the
+    // metric-neutral configuration the add-font entry points enforce.
+    {
+        const ImFontLoader* loader = imslug_get_font_loader();
+        TEST_CHECK(loader != nullptr);
+        ImFontConfig config;
+        imslug_prepare_font_config(&config);
+        TEST_CHECK(config.FontLoader == loader);
+        TEST_CHECK(config.FontLoaderData == nullptr);
+        TEST_CHECK(config.OversampleH == 1 && config.OversampleV == 1);
+        TEST_CHECK(config.RasterizerDensity == 1.0f);
+        TEST_CHECK(config.PixelSnapH == false);
+    }
 
     // -----------------------------------------------------------------------
     // Context + core mirror
@@ -137,6 +200,50 @@ int main()
             TEST_CHECK(memoryFont != nullptr);
             if (memoryFont != nullptr)
                 TEST_CHECK(imslug_is_registered(memoryFont) == 1);
+        }
+
+        // Custom RenderIO: the C trampolines forward UserData and the batch
+        // fields, and the pre-pass reserves instances through them.
+        TEST_CHECK(imslug_get_pools() != nullptr);
+        {
+            imslug_render_io renderIO = {};
+            renderIO.Name = "test-render-io";
+            renderIO.UserData = &g_FakeRenderIO;
+            renderIO.GetFrameIndex = FakeGetFrameIndex;
+            renderIO.ReserveInstances = FakeReserveInstances;
+            renderIO.DrawBatch = FakeDrawBatch;
+            TEST_CHECK(imslug_set_render_io(&renderIO) == 1);
+
+            io.FontDefault = font;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(400.0f, 200.0f), ImGuiCond_Always);
+            ImGui::Begin("c-api", nullptr, ImGuiWindowFlags_NoSavedSettings);
+            ImGui::TextUnformatted("Slug text through the C RenderIO");
+            ImGui::End();
+            ImGui::Render();
+
+            ImDrawData* drawData = ImGui::GetDrawData();
+            TEST_CHECK(drawData != nullptr);
+            imslug_preprocess_draw_data(drawData);
+            ImSlug::Statistics prepassStats;
+            ImSlug::GetStatistics(&prepassStats);
+            TEST_CHECK(prepassStats.LiveBatches > 0);
+            TEST_CHECK(prepassStats.Instances > 0);
+            TEST_CHECK(g_FakeRenderIO.FrameIndexCalls > 0);
+            TEST_CHECK(g_FakeRenderIO.ReserveCalls > 0);
+            TEST_CHECK(g_FakeRenderIO.DrawCalls == 0);  // the renderer invokes the callbacks
+
+            // The core installs its own C++ callback; the C entry point is a
+            // wrapper, so dispatch by data (the reset command has none).
+            for (ImDrawList* list : drawData->CmdLists)
+                for (const ImDrawCmd& cmd : list->CmdBuffer)
+                    if (cmd.UserCallback != nullptr && cmd.UserCallbackData != nullptr)
+                        imslug_draw_callback(list, &cmd);
+
+            TEST_CHECK(g_FakeRenderIO.DrawCalls > 0);
+            TEST_CHECK(g_FakeRenderIO.LastInstanceCount > 0);
+            TEST_CHECK(imslug_set_render_io(nullptr) == 1);
         }
 
         // Statistics mirror the C++ API field-for-field.

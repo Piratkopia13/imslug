@@ -29,6 +29,10 @@ namespace ImSlug
     // FontLoader/FontLoaderData are overwritten.
     void ImSlugAdapterPrepareFontConfig(ImFontConfig* cfg);
 
+    // The Slug ImFontLoader (stable process lifetime). Exposed for bindings
+    // that add fonts through their own ImGui wrapper.
+    const ImFontLoader* ImSlugAdapterGetFontLoader();
+
     // True when the ImFont was created through the adapter (any source carries
     // the Slug loader).
     bool ImSlugAdapterIsFontRegistered(const ImFont* font);

@@ -25,7 +25,9 @@
 #include "imslug_internal.h"
 
 #include "imgui.h"
+#if !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
 #include "imgui_impl_vulkan.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -1239,6 +1241,7 @@ namespace ImSlug
         vkCmdDraw(cmd, 4, instanceCount, 0, (uint32_t)ringFirstInstance);
     }
 
+#if !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
     // =====================================================================
     // ImGui adapter
     // =====================================================================
@@ -1515,4 +1518,5 @@ namespace ImSlug
     {
         return g_ImGuiVulkan.Initialized ? g_ImGuiVulkan.DebugOverlay : (uint32_t)ImSlugVulkanDebugOverlay_None;
     }
+#endif  // !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
 }  // namespace ImSlug

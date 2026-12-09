@@ -92,7 +92,7 @@ namespace
         ImDrawData* drawData = ImGui::GetDrawData();
         ImSlug::PreprocessDrawData(drawData);
         if (drawData != nullptr)
-            for (int listIndex = 0; listIndex < drawData->CmdListsCount; ++listIndex)
+            for (int listIndex = 0; listIndex < drawData->CmdLists.Size; ++listIndex)
             {
                 const ImDrawList* list = drawData->CmdLists[listIndex];
                 for (int i = 0; i < list->CmdBuffer.Size; ++i)
@@ -112,7 +112,7 @@ namespace
         if (drawData == nullptr)
             return;
         int callbacks = 0;
-        for (int listIndex = 0; listIndex < drawData->CmdListsCount; ++listIndex)
+        for (int listIndex = 0; listIndex < drawData->CmdLists.Size; ++listIndex)
         {
             const ImDrawList* list = drawData->CmdLists[listIndex];
             for (int i = 0; i < list->CmdBuffer.Size; ++i)
@@ -628,7 +628,7 @@ namespace
         ImDrawData* drawData = RunFrame(11);
         {
             int verts = 0;
-            for (int i = 0; i < drawData->CmdListsCount; ++i)
+            for (int i = 0; i < drawData->CmdLists.Size; ++i)
                 verts += drawData->CmdLists[i]->VtxBuffer.Size;
             std::printf("  atlas-update frame: ImGui drew %d glyph quads, %u instances\n", verts / 4, g_RingUsed);
         }

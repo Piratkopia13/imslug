@@ -8,7 +8,9 @@
 
 #include "imgui.h"
 
-#ifdef IMSLUG_C_EXAMPLE_VULKAN
+#include "imslug_c.h"  // imslug_draw_callback (standalone command walk)
+
+#if defined(IMSLUG_C_EXAMPLE_VULKAN) && !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
 #include "imgui_impl_vulkan.h"
 #endif
 
@@ -16,7 +18,7 @@ namespace
 {
     bool g_ContextCreated = false;
 
-#ifdef IMSLUG_C_EXAMPLE_VULKAN
+#if defined(IMSLUG_C_EXAMPLE_VULKAN) && !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
     bool g_VulkanInitialized = false;
 #endif
 
@@ -75,7 +77,7 @@ void ex_imgui_new_frame(float delta_time)
 {
     ImGuiIO& io = ImGui::GetIO();
     io.DeltaTime = delta_time > 0.0f ? delta_time : 1.0f / 60.0f;
-#ifdef IMSLUG_C_EXAMPLE_VULKAN
+#if defined(IMSLUG_C_EXAMPLE_VULKAN) && !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
     if (g_VulkanInitialized)
         ImGui_ImplVulkan_NewFrame();
 #endif
@@ -106,10 +108,46 @@ void* ex_imgui_get_draw_data(void)
     return (void*)ImGui::GetDrawData();
 }
 
+void ex_imgui_get_draw_geometry(ex_imgui_draw_geometry* out)
+{
+    if (out == nullptr)
+        return;
+    ImDrawData* drawData = ImGui::GetDrawData();
+    if (drawData == nullptr)
+    {
+        *out = ex_imgui_draw_geometry();
+        return;
+    }
+    out->DisplayPosX = drawData->DisplayPos.x;
+    out->DisplayPosY = drawData->DisplayPos.y;
+    out->DisplaySizeX = drawData->DisplaySize.x;
+    out->DisplaySizeY = drawData->DisplaySize.y;
+    out->FramebufferScaleX = drawData->FramebufferScale.x;
+    out->FramebufferScaleY = drawData->FramebufferScale.y;
+}
+
+void ex_imgui_invoke_slug_callbacks(void)
+{
+    ImDrawData* drawData = ImGui::GetDrawData();
+    if (drawData == nullptr)
+        return;
+    for (ImDrawList* list : drawData->CmdLists)
+    {
+        for (const ImDrawCmd& cmd : list->CmdBuffer)
+        {
+            // The pre-pass installs the core's internal callback, so match on
+            // the payload (a Slug batch) rather than the wrapper address. The
+            // injected reset-render-state command has no payload.
+            if (cmd.UserCallback != nullptr && cmd.UserCallbackData != nullptr)
+                imslug_draw_callback(list, &cmd);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Vulkan (stock Dear ImGui Vulkan backend)
 // ---------------------------------------------------------------------------
-#ifdef IMSLUG_C_EXAMPLE_VULKAN
+#if defined(IMSLUG_C_EXAMPLE_VULKAN) && !defined(IMSLUG_NO_IMGUI_VULKAN_BACKEND)
 int ex_imgui_vulkan_init(const ex_imgui_vulkan_init_info* info)
 {
     if (info == nullptr || g_VulkanInitialized)
@@ -145,4 +183,4 @@ void ex_imgui_vulkan_shutdown(void)
     ImGui_ImplVulkan_Shutdown();
     g_VulkanInitialized = false;
 }
-#endif  // IMSLUG_C_EXAMPLE_VULKAN
+#endif  // IMSLUG_C_EXAMPLE_VULKAN && !IMSLUG_NO_IMGUI_VULKAN_BACKEND
