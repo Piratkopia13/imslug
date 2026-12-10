@@ -67,6 +67,40 @@ int main()
     TEST_CHECK(imslug_core_build_glyph_instances(font, 0x10FFFFu, 0.0f, 0.0f, 18.0f, 1.0f, 1.0f, 1.0f, 1.0f, instances,
                                                  16) == 0);
 
+    // Pool dirty snapshots: the first glyph build marks rows, clearing resets
+    // the ranges, and a second build marks new rows again.
+    {
+        imslug_pool_dirty_snapshot snap = {};
+        TEST_CHECK(imslug_core_get_pool_dirty_snapshot(imslug_core_get_pools(), &snap) == 1);
+        TEST_CHECK(snap.CurveWidth == 4096 && snap.BandWidth == 4096);
+        TEST_CHECK(snap.CurveHeight >= snap.CurveUsedRows);
+        TEST_CHECK(snap.CurveDirtyRowMin <= snap.CurveDirtyRowMax);
+        TEST_CHECK(snap.CurveDirtyRowMax < snap.CurveHeight);
+        TEST_CHECK(snap.PaintRecordSize == 352);
+        TEST_CHECK(snap.PaintCount >= 0);
+
+        imslug_core_clear_pool_dirty(imslug_core_get_pools());
+        imslug_pool_dirty_snapshot cleared = {};
+        TEST_CHECK(imslug_core_get_pool_dirty_snapshot(imslug_core_get_pools(), &cleared) == 1);
+        TEST_CHECK(cleared.CurveDirtyRowMin > cleared.CurveDirtyRowMax);
+        TEST_CHECK(cleared.BandDirtyRowMin > cleared.BandDirtyRowMax);
+        TEST_CHECK(cleared.PaintDirtyRecordMin > cleared.PaintDirtyRecordMax);
+        TEST_CHECK(cleared.CurveTexels == snap.CurveTexels);
+        TEST_CHECK(cleared.BandTexels == snap.BandTexels);
+
+        // Building a new glyph marks rows again.
+        TEST_CHECK(imslug_core_build_glyph_instances(font, (uint32_t)'B', 0.0f, 0.0f, 18.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+                                                     instances, 16) == 1);
+        imslug_pool_dirty_snapshot rebuilt = {};
+        TEST_CHECK(imslug_core_get_pool_dirty_snapshot(imslug_core_get_pools(), &rebuilt) == 1);
+        TEST_CHECK(rebuilt.CurveDirtyRowMin <= rebuilt.CurveDirtyRowMax);
+        TEST_CHECK(rebuilt.BandDirtyRowMin <= rebuilt.BandDirtyRowMax);
+
+        imslug_core_clear_pool_dirty(nullptr);
+        TEST_CHECK(imslug_core_get_pool_dirty_snapshot(nullptr, &snap) == 0);
+        TEST_CHECK(imslug_core_get_pool_dirty_snapshot(imslug_core_get_pools(), nullptr) == 0);
+    }
+
     imslug_core_destroy_font(font);
     imslug_core_shutdown();
     TEST_CHECK(imslug_core_is_initialized() == 0);

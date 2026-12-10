@@ -148,6 +148,48 @@ extern "C"
                                                        float pen_y, float pixels_per_em, float r, float g, float b,
                                                        float a, imslug_glyph_instance* out_instances, int capacity);
 
+    // ---------------------------------------------------------------------------
+    // Pool dirty snapshots (incremental GPU uploads)
+    // ---------------------------------------------------------------------------
+    // A read-only view of the core pools as they are right before an upload.
+    // The backend copies the dirty ranges into GPU resources and then calls
+    // imslug_core_clear_pool_dirty, so the next snapshot only reports new rows.
+    typedef struct imslug_pool_dirty_snapshot
+    {
+        // Curve pool (RGBA16F: 4 uint16_t per texel = 8 bytes/texel)
+        const uint16_t* CurveTexels;
+        int CurveWidth;
+        int CurveHeight;
+        int CurveUsedRows;
+        int CurveDirtyRowMin;
+        int CurveDirtyRowMax;
+
+        // Band pool (R16G16_UINT: 2 uint16_t per texel = 4 bytes/texel)
+        const uint16_t* BandTexels;
+        int BandWidth;
+        int BandHeight;
+        int BandUsedRows;
+        int BandDirtyRowMin;
+        int BandDirtyRowMax;
+
+        // Paint pool (std430 ImSlugPaintRecord array, 352 bytes/record)
+        const void* PaintBytes;
+        int PaintCount;
+        int PaintRecordSize;
+        int PaintDirtyRecordMin;
+        int PaintDirtyRecordMax;
+    } imslug_pool_dirty_snapshot;
+
+    // Fills `out_snapshot`, returning 1 on success and 0 on invalid arguments
+    // (or an uninitialized pool). The pointer fields remain owned by imslug and
+    // stay valid until the pools grow or the core is shut down.
+    IMSLUG_C_API int imslug_core_get_pool_dirty_snapshot(const struct imslug_pools* pools,
+                                                         imslug_pool_dirty_snapshot* out_snapshot);
+
+    // Clears every dirty range (curve + band rows and paint records) after the
+    // caller uploaded the snapshot.
+    IMSLUG_C_API void imslug_core_clear_pool_dirty(struct imslug_pools* pools);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

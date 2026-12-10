@@ -321,6 +321,51 @@ typedef uint16_t imslug_wchar;
     IMSLUG_C_API int imslug_set_render_io(const imslug_render_io* render_io);
 
     // ---------------------------------------------------------------------------
+    // Context-free draw-command extraction (detached/engine renderers)
+    // ---------------------------------------------------------------------------
+    // A C-layout mirror of ImDrawVert (20 bytes: pos.xy, uv.xy, col RGBA8).
+    typedef struct imslug_draw_vert
+    {
+        float PosX, PosY;
+        float UvX, UvY;
+        uint32_t Col;
+    } imslug_draw_vert;
+
+    typedef enum imslug_extracted_op_kind
+    {
+        IMSLUG_OP_GEOMETRY = 0,
+        IMSLUG_OP_SLUG_BATCH = 1,
+    } imslug_extracted_op_kind;
+
+    // One piece of a source draw command, in emission order.
+    typedef struct imslug_extracted_op
+    {
+        uint32_t Kind;           // imslug_extracted_op_kind
+        uint32_t IdxOffset;      // relative to the command's idx_offset (geometry)
+        uint32_t ElemCount;      // index count (geometry)
+        uint32_t FirstInstance;  // index into out_instances (Slug batch)
+        uint32_t InstanceCount;  // instance count (Slug batch)
+        float ClipMinX, ClipMinY, ClipMaxX, ClipMaxY;
+    } imslug_extracted_op;
+
+    // Classifies one ImGui draw command without an ImGui context, draw data or
+    // backend: plain triangles become geometry ops, Slug glyph quads become
+    // Slug-batch ops plus glyph instances. `verts`/`indices` are the draw
+    // list's base buffers; ImGui's vtx_offset/idx_offset are in elements.
+    //
+    // Returns 1 on success, 0 on invalid arguments or truncated output capacity.
+    // With out_ops/out_instances NULL (or their capacities too small) the
+    // required counts are written to out_op_count/out_instance_count and the
+    // call returns 0; callers query first, grow, then call again.
+    IMSLUG_C_API int imslug_extract_draw_cmd(const imslug_draw_vert* verts, uint32_t vert_count,
+                                             const uint16_t* indices, uint32_t idx_count, uint32_t vtx_offset,
+                                             uint32_t idx_offset, uint32_t elem_count, float clip_min_x,
+                                             float clip_min_y, float clip_max_x, float clip_max_y,
+                                             imslug_extracted_op* out_ops, uint32_t op_cap, uint32_t* out_op_count,
+                                             imslug_glyph_instance* out_instances, uint32_t instance_cap,
+                                             uint32_t* out_instance_count);
+
+    // ---------------------------------------------------------------------------
     // Font loader interop (custom ImGui bindings)
     // ---------------------------------------------------------------------------
     // The `ImFontLoader` imslug installs on its font sources. Bindings that add

@@ -20,6 +20,7 @@
 
 #include "imslug.h"
 
+#include "imslug_c.h"
 #include "imslug_imgui_adapter.h"
 #include "imslug_internal.h"
 #include "imslug_packed.h"
@@ -151,6 +152,14 @@ namespace ImSlug
         };
 
         Core g_Core;
+
+        // The C extraction ABI mirrors the Dear ImGui vertex layout. A change
+        // here means the extractor must grow a stride/offset parameter first.
+        static_assert(sizeof(imslug_draw_vert) == sizeof(ImDrawVert), "imslug_draw_vert must mirror ImDrawVert");
+        static_assert(offsetof(imslug_draw_vert, PosX) == offsetof(ImDrawVert, pos), "imslug_draw_vert.pos mismatch");
+        static_assert(offsetof(imslug_draw_vert, UvX) == offsetof(ImDrawVert, uv), "imslug_draw_vert.uv mismatch");
+        static_assert(offsetof(imslug_draw_vert, Col) == offsetof(ImDrawVert, col), "imslug_draw_vert.col mismatch");
+        static_assert(sizeof(ImDrawIdx) == sizeof(uint16_t), "imslug_extract_draw_cmd requires 16-bit ImDrawIdx");
 
         // ---------------------------------------------------------------------
         // Growth helpers
@@ -429,14 +438,30 @@ namespace ImSlug
         // ---------------------------------------------------------------------
         // Command rewriting
         // ---------------------------------------------------------------------
+        // Shared run state: a Slug batch is a maximal run of glyphs that share
+        // one CPU fine-clip rectangle inside one source command. Both the
+        // ImGui CmdBuffer rewrite and the context-free extractor drive the same
+        // classification/emission logic through a sink (see ProcessTriangleRange).
+        struct RunState
+        {
+            bool Open;
+            float ClipL, ClipT, ClipR, ClipB;  // pinned fine-clip edges (+-1e30 = unknown)
+        };
+
+        void ResetRun(RunState* run)
+        {
+            run->Open = false;
+            run->ClipL = run->ClipT = -1.0e30f;
+            run->ClipR = run->ClipB = 1.0e30f;
+        }
+
         struct RewriteState
         {
             ImDrawList* List;
-            int OutCount;    // written commands in CmdScratch
-            bool OutFailed;  // CmdScratch growth failed: abort without touching the list
-            bool RunOpen;
-            ImSlugBatch* Batch;                // live run being built
-            float ClipL, ClipT, ClipR, ClipB;  // pinned fine-clip edges (+-1e30 = unknown)
+            int OutCount;             // written commands in CmdScratch
+            bool OutFailed;           // CmdScratch growth failed: abort without touching the list
+            ImSlugBatch* Batch;       // live run being built
+            const ImDrawCmd* Source;  // the source command of the triangles being processed
 
             // Grows CmdScratch before every write. A single source command can
             // produce an unbounded number of output commands (N alternating
@@ -455,25 +480,66 @@ namespace ImSlug
                 return !OutFailed;
             }
 
-            bool FlushGeometry(const ImDrawCmd& src, int firstTriangle, int triangleCount)
+            bool FlushGeometry(int firstTriangle, int triangleCount)
             {
                 if (triangleCount <= 0)
                     return true;
                 if (!ReserveOut(1))
                     return false;
-                ImDrawCmd cmd = src;
-                cmd.IdxOffset = src.IdxOffset + (unsigned int)firstTriangle * 3u;
+                ImDrawCmd cmd = *Source;
+                cmd.IdxOffset = Source->IdxOffset + (unsigned int)firstTriangle * 3u;
                 cmd.ElemCount = (unsigned int)triangleCount * 3u;
                 g_Core.CmdScratch[OutCount++] = cmd;
                 return true;
             }
 
-            bool CloseRun(const ImDrawCmd& src)
+            bool HasBatch() const { return Batch != nullptr; }
+
+            void GetBatchClip(float* outL, float* outT, float* outR, float* outB) const
             {
-                if (!RunOpen)
+                *outL = Batch->ClipMinX;
+                *outT = Batch->ClipMinY;
+                *outR = Batch->ClipMaxX;
+                *outB = Batch->ClipMaxY;
+            }
+
+            bool AppendGlyphRun(const ImSlugGlyphInstance* instances, int count, float clipL, float clipT, float clipR,
+                                float clipB, bool extend)
+            {
+                int firstInstance = 0;
+                if (!AppendInstances(instances, count, &firstInstance))
+                    return false;
+                if (!extend)
+                {
+                    Batch = AppendBatch();
+                    if (Batch == nullptr)
+                        return false;
+                    Batch->FrameIndex = g_Core.RenderIO != nullptr ? g_Core.RenderIO->GetFrameIndex() : 0u;
+                    Batch->ClipMinX = clipL;
+                    Batch->ClipMinY = clipT;
+                    Batch->ClipMaxX = clipR;
+                    Batch->ClipMaxY = clipB;
+                    Batch->FirstInstance = (uint32_t)firstInstance;
+                    Batch->InstanceCount = (uint32_t)count;
+                }
+                else
+                {
+                    Batch->ClipMinX = ImSlugMin(Batch->ClipMinX, clipL);
+                    Batch->ClipMinY = ImSlugMin(Batch->ClipMinY, clipT);
+                    Batch->ClipMaxX = ImSlugMax(Batch->ClipMaxX, clipR);
+                    Batch->ClipMaxY = ImSlugMax(Batch->ClipMaxY, clipB);
+                    Batch->InstanceCount += (uint32_t)count;
+                }
+                return true;
+            }
+
+            bool CloseRun()
+            {
+                if (Batch == nullptr)
                     return true;
                 if (!ReserveOut(2))
                     return false;
+                const ImDrawCmd& src = *Source;
                 // The run's scissor is the union of the cropped quads (exactly
                 // what ImGui's CPU fine clip produced), never wider than the
                 // command's own clip rect (window clipping stays GPU-side).
@@ -504,10 +570,7 @@ namespace ImSlug
                 resetCmd.UserCallbackDataOffset = -1;
                 g_Core.CmdScratch[OutCount++] = resetCmd;
 
-                RunOpen = false;
                 Batch = nullptr;
-                ClipL = ClipT = -1.0e30f;
-                ClipR = ClipB = 1.0e30f;
                 return true;
             }
         };
@@ -516,8 +579,9 @@ namespace ImSlug
         // Returns true when an instance was appended. `outRestart` is set when the
         // glyph's fine clip is inconsistent with the open run: the caller closes the
         // run and calls again (the second call opens a fresh run).
-        bool EmitGlyph(RewriteState& state, const ImDrawVert* verts, unsigned int vtxOffset, const ImDrawIdx* indices,
-                       int tri, bool* outRestart)
+        template<typename Sink>
+        bool EmitGlyph(RunState& run, Sink& sink, const ImDrawVert* verts, unsigned int vtxOffset,
+                       const ImDrawIdx* indices, int tri, bool update_stats, bool* outRestart)
         {
             *outRestart = false;
 
@@ -588,17 +652,17 @@ namespace ImSlug
             // A run shares one scissor: every glyph of the run must be consistent
             // with a single CPU fine-clip rectangle. Cropped sides pin the edge;
             // uncropped sides must stay inside an already-pinned edge.
-            if (state.Batch != nullptr)
+            if (sink.HasBatch())
             {
                 const bool consistent =
-                    (!croppedL || state.ClipL <= -1.0e30f || fabsf(state.ClipL - quadL) <= kClipEdgeEpsilon) &&
-                    (croppedL || state.ClipL <= quadL + kClipEdgeEpsilon) &&
-                    (!croppedT || state.ClipT <= -1.0e30f || fabsf(state.ClipT - quadT) <= kClipEdgeEpsilon) &&
-                    (croppedT || state.ClipT <= quadT + kClipEdgeEpsilon) &&
-                    (!croppedR || state.ClipR >= 1.0e30f || fabsf(state.ClipR - quadR) <= kClipEdgeEpsilon) &&
-                    (croppedR || state.ClipR >= quadR - kClipEdgeEpsilon) &&
-                    (!croppedB || state.ClipB >= 1.0e30f || fabsf(state.ClipB - quadB) <= kClipEdgeEpsilon) &&
-                    (croppedB || state.ClipB >= quadB - kClipEdgeEpsilon);
+                    (!croppedL || run.ClipL <= -1.0e30f || fabsf(run.ClipL - quadL) <= kClipEdgeEpsilon) &&
+                    (croppedL || run.ClipL <= quadL + kClipEdgeEpsilon) &&
+                    (!croppedT || run.ClipT <= -1.0e30f || fabsf(run.ClipT - quadT) <= kClipEdgeEpsilon) &&
+                    (croppedT || run.ClipT <= quadT + kClipEdgeEpsilon) &&
+                    (!croppedR || run.ClipR >= 1.0e30f || fabsf(run.ClipR - quadR) <= kClipEdgeEpsilon) &&
+                    (croppedR || run.ClipR >= quadR - kClipEdgeEpsilon) &&
+                    (!croppedB || run.ClipB >= 1.0e30f || fabsf(run.ClipB - quadB) <= kClipEdgeEpsilon) &&
+                    (croppedB || run.ClipB >= quadB - kClipEdgeEpsilon);
                 if (!consistent)
                 {
                     *outRestart = true;
@@ -619,6 +683,7 @@ namespace ImSlug
             const bool useColor = slab->ColorGlyph != nullptr && g_Core.Cfg.EnableColorFonts;
             const ImSlugGlyphInstance* instances = nullptr;
             int instanceCount = 0;
+            ImSlugGlyphInstance singleInstance;
 
             if (useColor)
             {
@@ -629,14 +694,15 @@ namespace ImSlug
                 instanceCount = ImSlugBuildColorGlyphInstances(slab->ColorGlyph, penX, penY, pixelsPerEm, tintA,
                                                                g_Core.ColorInstances, layerCount, nullptr);
                 instances = g_Core.ColorInstances;
-                g_Core.Stats.ColorLayers += (uint32_t)instanceCount;
+                if (update_stats)
+                    g_Core.Stats.ColorLayers += (uint32_t)instanceCount;
             }
             else
             {
-                ImSlugGlyphInstance instance;
-                ImSlugBuildGlyphInstance(slab->Record, penX, penY, pixelsPerEm, tintR, tintG, tintB, tintA, &instance);
+                ImSlugBuildGlyphInstance(slab->Record, penX, penY, pixelsPerEm, tintR, tintG, tintB, tintA,
+                                         &singleInstance);
 
-                if (g_Core.Cfg.DebugDrawBounds)
+                if (update_stats && g_Core.Cfg.DebugDrawBounds)
                 {
                     // Reconstruction: the instance must cover the drawn (possibly
                     // cropped) quad. Fallback: the instance must stay inside it
@@ -645,58 +711,22 @@ namespace ImSlug
                     // outlines, which do not need to cover the base glyph's box.
                     bool valid;
                     if (cropped && !g_Core.Cfg.EnableFineClipReconstruction)
-                        valid = instance.ScreenMinX >= quadL - kPlacementSlack &&
-                                instance.ScreenMaxX <= quadR + kPlacementSlack &&
-                                instance.ScreenMinY >= quadT - kPlacementSlack &&
-                                instance.ScreenMaxY <= quadB + kPlacementSlack;
+                        valid = singleInstance.ScreenMinX >= quadL - kPlacementSlack &&
+                                singleInstance.ScreenMaxX <= quadR + kPlacementSlack &&
+                                singleInstance.ScreenMinY >= quadT - kPlacementSlack &&
+                                singleInstance.ScreenMaxY <= quadB + kPlacementSlack;
                     else
-                        valid = instance.ScreenMinX <= quadL + kPlacementSlack &&
-                                instance.ScreenMaxX >= quadR - kPlacementSlack &&
-                                instance.ScreenMinY <= quadT + kPlacementSlack &&
-                                instance.ScreenMaxY >= quadB - kPlacementSlack;
+                        valid = singleInstance.ScreenMinX <= quadL + kPlacementSlack &&
+                                singleInstance.ScreenMaxX >= quadR - kPlacementSlack &&
+                                singleInstance.ScreenMinY <= quadT + kPlacementSlack &&
+                                singleInstance.ScreenMaxY >= quadB - kPlacementSlack;
                     if (!valid)
                         g_Core.Stats.BoundsMismatches++;
                     IMSLUG_ASSERT(valid && "imslug: reconstructed glyph bounds do not cover the source quad");
                 }
 
-                // The arena holds the instances; CommitBatches() moves them into
-                // the backend ring once the whole draw data has been classified.
-                ImSlugGlyphInstance singleInstance = instance;
-                if (state.Batch == nullptr)
-                {
-                    state.Batch = AppendBatch();
-                    if (state.Batch == nullptr)
-                        return false;
-                    state.Batch->FrameIndex = g_Core.RenderIO != nullptr ? g_Core.RenderIO->GetFrameIndex() : 0u;
-                    state.Batch->ClipMinX = quadL;
-                    state.Batch->ClipMinY = quadT;
-                    state.Batch->ClipMaxX = quadR;
-                    state.Batch->ClipMaxY = quadB;
-                }
-                else
-                {
-                    state.Batch->ClipMinX = ImSlugMin(state.Batch->ClipMinX, quadL);
-                    state.Batch->ClipMinY = ImSlugMin(state.Batch->ClipMinY, quadT);
-                    state.Batch->ClipMaxX = ImSlugMax(state.Batch->ClipMaxX, quadR);
-                    state.Batch->ClipMaxY = ImSlugMax(state.Batch->ClipMaxY, quadB);
-                }
-                int firstInstance = 0;
-                if (!AppendInstances(&singleInstance, 1, &firstInstance))
-                    return false;
-                if (state.Batch->InstanceCount == 0)
-                    state.Batch->FirstInstance = (uint32_t)firstInstance;
-                state.Batch->InstanceCount++;
-
-                if (croppedL)
-                    state.ClipL = quadL;
-                if (croppedT)
-                    state.ClipT = quadT;
-                if (croppedR)
-                    state.ClipR = quadR;
-                if (croppedB)
-                    state.ClipB = quadB;
-                state.RunOpen = true;
-                return true;
+                instances = &singleInstance;
+                instanceCount = 1;
             }
 
             if (instanceCount <= 0)
@@ -707,7 +737,7 @@ namespace ImSlug
             // fine-clipped glyph the pinned clip edges stay authoritative, so
             // the layer extents are only folded in for uncropped glyphs.
             float clipL = quadL, clipT = quadT, clipR = quadR, clipB = quadB;
-            if (!cropped)
+            if (useColor && !cropped)
             {
                 for (int i = 0; i < instanceCount; ++i)
                 {
@@ -718,45 +748,283 @@ namespace ImSlug
                     clipB = ImSlugMax(clipB, layerInstance.ScreenMaxY);
                 }
             }
-            if (state.Batch == nullptr)
-            {
-                state.Batch = AppendBatch();
-                if (state.Batch == nullptr)
-                    return false;
-                state.Batch->FrameIndex = g_Core.RenderIO != nullptr ? g_Core.RenderIO->GetFrameIndex() : 0u;
-                state.Batch->ClipMinX = clipL;
-                state.Batch->ClipMinY = clipT;
-                state.Batch->ClipMaxX = clipR;
-                state.Batch->ClipMaxY = clipB;
-            }
-            else
-            {
-                state.Batch->ClipMinX = ImSlugMin(state.Batch->ClipMinX, clipL);
-                state.Batch->ClipMinY = ImSlugMin(state.Batch->ClipMinY, clipT);
-                state.Batch->ClipMaxX = ImSlugMax(state.Batch->ClipMaxX, clipR);
-                state.Batch->ClipMaxY = ImSlugMax(state.Batch->ClipMaxY, clipB);
-            }
 
-            int firstInstance = 0;
-            if (!AppendInstances(instances, instanceCount, &firstInstance))
+            if (!sink.AppendGlyphRun(instances, instanceCount, clipL, clipT, clipR, clipB, sink.HasBatch()))
                 return false;
-            if (state.Batch->InstanceCount == 0)
-                state.Batch->FirstInstance = (uint32_t)firstInstance;
-            state.Batch->InstanceCount += (uint32_t)instanceCount;
 
             // Pin the fine-clip edges this glyph revealed (the base quad's
             // clip governs every layer).
             if (croppedL)
-                state.ClipL = quadL;
+                run.ClipL = quadL;
             if (croppedT)
-                state.ClipT = quadT;
+                run.ClipT = quadT;
             if (croppedR)
-                state.ClipR = quadR;
+                run.ClipR = quadR;
             if (croppedB)
-                state.ClipB = quadB;
-            state.RunOpen = true;
+                run.ClipB = quadB;
+            run.Open = true;
             return true;
         }
+
+        // Classifies and emits one source command's triangles into `sink`.
+        // Shared verbatim by PreprocessDrawList (ImGui CmdBuffer rewrite) and
+        // imslug_extract_draw_cmd (context-free engine renderers).
+        template<typename Sink>
+        bool ProcessTriangleRange(const ImDrawVert* verts, const ImDrawIdx* indices, unsigned int vtxOffset,
+                                  unsigned int idxOffset, int triCount, Sink& sink, bool update_stats)
+        {
+            if (triCount <= 0)
+                return true;
+            if (!EnsureCapacity((void**)&g_Core.TriActions, &g_Core.TriActionsCapacity, triCount, sizeof(uint8_t)))
+                return false;
+
+            // Classify: a triangle is a glyph candidate when its three vertices
+            // decode to the same slab; the pair completes when the second
+            // triangle matches the ImGui text quad pattern.
+            for (int tri = 0; tri < triCount; ++tri)
+                g_Core.TriActions[tri] = TriAction_Geometry;
+
+            for (int tri = 0; tri < triCount; ++tri)
+            {
+                if (g_Core.TriActions[tri] != TriAction_Geometry)
+                    continue;  // already consumed as a glyph tail
+                ImSlugDecodedVertex d0, d1, d2, e0, e1, e2;
+                const unsigned int a0 = vtxOffset + indices[idxOffset + tri * 3 + 0];
+                const unsigned int a1 = vtxOffset + indices[idxOffset + tri * 3 + 1];
+                const unsigned int a2 = vtxOffset + indices[idxOffset + tri * 3 + 2];
+                const bool d0ok = ImSlugAdapterDecodeVertex(verts[a0].uv.x, verts[a0].uv.y, &d0);
+                const bool d1ok = ImSlugAdapterDecodeVertex(verts[a1].uv.x, verts[a1].uv.y, &d1);
+                const bool d2ok = ImSlugAdapterDecodeVertex(verts[a2].uv.x, verts[a2].uv.y, &d2);
+                if (!(d0ok && d1ok && d2ok))
+                {
+                    // Mixed triangle: one or two corners decode as
+                    // Slug handles, the rest do not - ImGui produced this,
+                    // for example with a degenerate (NaN interpolating)
+                    // fine clip. Neither path can draw it: geometry would
+                    // sample the atlas at the magic UVs, so it is dropped
+                    // instead of leaking Slug-looking vertices into the
+                    // geometry stream. Fully non-Slug triangles stay
+                    // geometry (an app UV can only misfire in the magic
+                    // band if all three corners land there, the same
+                    // narrow false-positive window the decoder accepts).
+                    if (d0ok || d1ok || d2ok)
+                        g_Core.TriActions[tri] = TriAction_Drop;
+                    continue;
+                }
+                bool complete = false;
+                if (tri + 1 < triCount && g_Core.TriActions[tri + 1] == TriAction_Geometry)
+                {
+                    const unsigned int b0 = vtxOffset + indices[idxOffset + tri * 3 + 3];
+                    const unsigned int b1 = vtxOffset + indices[idxOffset + tri * 3 + 4];
+                    const unsigned int b2 = vtxOffset + indices[idxOffset + tri * 3 + 5];
+                    bool tailDecoded = false;
+                    if (ImSlugAdapterDecodeVertex(verts[b0].uv.x, verts[b0].uv.y, &e0) &&
+                        ImSlugAdapterDecodeVertex(verts[b1].uv.x, verts[b1].uv.y, &e1) &&
+                        ImSlugAdapterDecodeVertex(verts[b2].uv.x, verts[b2].uv.y, &e2))
+                        tailDecoded = true;
+                    const unsigned int m = ImSlugMin(ImSlugMin(a0, a1), a2);
+                    const bool pattern = (a0 == m && a1 == m + 1 && a2 == m + 2);
+                    const bool tailPattern = tailDecoded && (b0 == m && b1 == m + 2 && b2 == m + 3) &&
+                                             (e0.Slab == d0.Slab && e1.Slab == d0.Slab && e2.Slab == d0.Slab);
+                    complete = pattern && tailPattern;
+                    if (!complete && b0 == m && b1 == m + 2 && b2 == m + 3)
+                    {
+                        // This quad's tail half cannot complete the glyph:
+                        // drop it too, or its Slug UVs would be drawn as
+                        // geometry (the head is dropped just below).
+                        g_Core.TriActions[tri + 1] = TriAction_Drop;
+                    }
+                }
+                if (complete)
+                {
+                    g_Core.TriActions[tri] = TriAction_Glyph;
+                    g_Core.TriActions[tri + 1] = TriAction_GlyphTail;
+                    tri++;
+                }
+                else
+                {
+                    // Half a glyph (e.g. a command boundary mid-glyph) or a lone
+                    // Slug-looking triangle: drawable through neither path, so
+                    // it is dropped.
+                    g_Core.TriActions[tri] = TriAction_Drop;
+                }
+            }
+
+            RunState run;
+            ResetRun(&run);
+            auto close_run = [&]()
+            {
+                if (!sink.CloseRun())
+                    return false;
+                ResetRun(&run);
+                return true;
+            };
+
+            // Emit geometry ranges and text runs in order.
+            for (int tri = 0; tri < triCount;)
+            {
+                const uint8_t action = g_Core.TriActions[tri];
+                if (action == TriAction_Geometry)
+                {
+                    if (!close_run())
+                        return false;
+                    int end = tri;
+                    while (end < triCount && g_Core.TriActions[end] == TriAction_Geometry)
+                        end++;
+                    if (!sink.FlushGeometry(tri, end - tri))
+                        return false;
+                    tri = end;
+                    continue;
+                }
+                if (action == TriAction_Drop)
+                {
+                    if (!close_run())
+                        return false;
+                    tri++;
+                    continue;
+                }
+
+                // TriAction_Glyph: both triangles; the tail is consumed here.
+                bool restart = false;
+                const bool emitted =
+                    EmitGlyph(run, sink, verts, vtxOffset, indices + idxOffset, tri, update_stats, &restart);
+                if (!emitted && restart)
+                {
+                    if (!close_run())
+                        return false;
+                    bool restartAgain = false;
+                    EmitGlyph(run, sink, verts, vtxOffset, indices + idxOffset, tri, update_stats, &restartAgain);
+                }
+                tri += 2;
+            }
+            return close_run();
+        }
+
+        // Counting pass for the context-free extractor: no output storage, only
+        // the op/instance counts. Keeps the same run/restart behavior as the
+        // real pass so the counts are exact.
+        struct CountSink
+        {
+            uint32_t OpCount = 0;
+            uint32_t InstanceCount = 0;
+            bool BatchOpen = false;
+
+            bool HasBatch() const { return BatchOpen; }
+
+            bool FlushGeometry(int firstTriangle, int triangleCount)
+            {
+                (void)firstTriangle;
+                if (triangleCount > 0)
+                    OpCount++;
+                return true;
+            }
+
+            bool AppendGlyphRun(const ImSlugGlyphInstance* instances, int count, float clipL, float clipT, float clipR,
+                                float clipB, bool extend)
+            {
+                (void)instances;
+                (void)clipL;
+                (void)clipT;
+                (void)clipR;
+                (void)clipB;
+                (void)extend;
+                InstanceCount += (uint32_t)count;
+                if (!extend)
+                    OpCount++;
+                BatchOpen = true;
+                return true;
+            }
+
+            bool CloseRun()
+            {
+                BatchOpen = false;
+                return true;
+            }
+        };
+
+        // Real extractor sink: writes imslug_extracted_op records and glyph
+        // instances into caller-owned buffers. Batch clip rects are clamped to
+        // the source command's clip rect so fine-clipped glyphs cannot leak.
+        struct ExtractSink
+        {
+            imslug_extracted_op* Ops;
+            uint32_t OpCap;
+            uint32_t OpCount;
+            imslug_glyph_instance* Instances;
+            uint32_t InstanceCap;
+            uint32_t InstanceCount;
+            float SrcMinX, SrcMinY, SrcMaxX, SrcMaxY;
+            bool BatchOpen;
+
+            bool HasBatch() const { return BatchOpen; }
+
+            bool FlushGeometry(int firstTriangle, int triangleCount)
+            {
+                if (triangleCount <= 0)
+                    return true;
+                if (OpCount >= OpCap)
+                    return false;
+                imslug_extracted_op& op = Ops[OpCount++];
+                memset(&op, 0, sizeof(op));
+                op.Kind = IMSLUG_OP_GEOMETRY;
+                op.IdxOffset = (uint32_t)firstTriangle * 3u;
+                op.ElemCount = (uint32_t)triangleCount * 3u;
+                op.ClipMinX = SrcMinX;
+                op.ClipMinY = SrcMinY;
+                op.ClipMaxX = SrcMaxX;
+                op.ClipMaxY = SrcMaxY;
+                return true;
+            }
+
+            bool AppendGlyphRun(const ImSlugGlyphInstance* instances, int count, float clipL, float clipT, float clipR,
+                                float clipB, bool extend)
+            {
+                if (count <= 0)
+                    return true;
+                if (InstanceCount + (uint32_t)count > InstanceCap)
+                    return false;
+                const uint32_t firstInstance = InstanceCount;
+                memcpy(Instances + InstanceCount, instances, (size_t)count * sizeof(ImSlugGlyphInstance));
+                InstanceCount += (uint32_t)count;
+
+                const float clampedL = ImSlugMax(clipL, SrcMinX);
+                const float clampedT = ImSlugMax(clipT, SrcMinY);
+                const float clampedR = ImSlugMin(clipR, SrcMaxX);
+                const float clampedB = ImSlugMin(clipB, SrcMaxY);
+
+                if (!extend)
+                {
+                    if (OpCount >= OpCap)
+                        return false;
+                    imslug_extracted_op& op = Ops[OpCount++];
+                    memset(&op, 0, sizeof(op));
+                    op.Kind = IMSLUG_OP_SLUG_BATCH;
+                    op.FirstInstance = firstInstance;
+                    op.InstanceCount = (uint32_t)count;
+                    op.ClipMinX = clampedL;
+                    op.ClipMinY = clampedT;
+                    op.ClipMaxX = clampedR;
+                    op.ClipMaxY = clampedB;
+                    BatchOpen = true;
+                }
+                else
+                {
+                    imslug_extracted_op& op = Ops[OpCount - 1];
+                    op.InstanceCount += (uint32_t)count;
+                    op.ClipMinX = ImSlugMin(op.ClipMinX, clampedL);
+                    op.ClipMinY = ImSlugMin(op.ClipMinY, clampedT);
+                    op.ClipMaxX = ImSlugMax(op.ClipMaxX, clampedR);
+                    op.ClipMaxY = ImSlugMax(op.ClipMaxY, clampedB);
+                }
+                return true;
+            }
+
+            bool CloseRun()
+            {
+                BatchOpen = false;
+                return true;
+            }
+        };
 
         void PreprocessDrawList(ImDrawList* list)
         {
@@ -768,10 +1036,8 @@ namespace ImSlug
             state.List = list;
             state.OutCount = 0;
             state.OutFailed = false;
-            state.RunOpen = false;
             state.Batch = nullptr;
-            state.ClipL = state.ClipT = -1.0e30f;
-            state.ClipR = state.ClipB = 1.0e30f;
+            state.Source = nullptr;
 
             const ImDrawCmd* sourceCommands = list->CmdBuffer.Data;
             const ImDrawVert* verts = list->VtxBuffer.Data;
@@ -780,12 +1046,13 @@ namespace ImSlug
             for (int cmdIndex = 0; cmdIndex < cmdCount; ++cmdIndex)
             {
                 const ImDrawCmd& src = sourceCommands[cmdIndex];
+                state.Source = &src;
                 if (src.UserCallback != nullptr)
                 {
                     // Third-party callbacks (including already-injected reset and
                     // sampler callbacks) pass through untouched, and they break any
                     // open text run.
-                    if (!state.CloseRun(src) || !state.ReserveOut(1))
+                    if (!state.CloseRun() || !state.ReserveOut(1))
                         return;  // scratch growth failed: leave the list untouched
                     g_Core.CmdScratch[state.OutCount++] = src;
                     continue;
@@ -794,124 +1061,13 @@ namespace ImSlug
                 const int triCount = (int)(src.ElemCount / 3u);
                 if (triCount == 0)
                 {
-                    if (!state.CloseRun(src) || !state.ReserveOut(1))
+                    if (!state.CloseRun() || !state.ReserveOut(1))
                         return;
                     g_Core.CmdScratch[state.OutCount++] = src;
                     continue;
                 }
 
-                if (!EnsureCapacity((void**)&g_Core.TriActions, &g_Core.TriActionsCapacity, triCount, sizeof(uint8_t)))
-                    return;
-
-                // Classify: a triangle is a glyph candidate when its three vertices
-                // decode to the same slab; the pair completes when the second
-                // triangle matches the ImGui text quad pattern.
-                for (int tri = 0; tri < triCount; ++tri)
-                    g_Core.TriActions[tri] = TriAction_Geometry;
-
-                for (int tri = 0; tri < triCount; ++tri)
-                {
-                    if (g_Core.TriActions[tri] != TriAction_Geometry)
-                        continue;  // already consumed as a glyph tail
-                    ImSlugDecodedVertex d0, d1, d2, e0, e1, e2;
-                    const unsigned int a0 = src.VtxOffset + indices[src.IdxOffset + tri * 3 + 0];
-                    const unsigned int a1 = src.VtxOffset + indices[src.IdxOffset + tri * 3 + 1];
-                    const unsigned int a2 = src.VtxOffset + indices[src.IdxOffset + tri * 3 + 2];
-                    const bool d0ok = ImSlugAdapterDecodeVertex(verts[a0].uv.x, verts[a0].uv.y, &d0);
-                    const bool d1ok = ImSlugAdapterDecodeVertex(verts[a1].uv.x, verts[a1].uv.y, &d1);
-                    const bool d2ok = ImSlugAdapterDecodeVertex(verts[a2].uv.x, verts[a2].uv.y, &d2);
-                    if (!(d0ok && d1ok && d2ok))
-                    {
-                        // Mixed triangle: one or two corners decode as
-                        // Slug handles, the rest do not - ImGui produced this,
-                        // for example with a degenerate (NaN interpolating)
-                        // fine clip. Neither path can draw it: geometry would
-                        // sample the atlas at the magic UVs, so it is dropped
-                        // instead of leaking Slug-looking vertices into the
-                        // geometry stream. Fully non-Slug triangles stay
-                        // geometry (an app UV can only misfire in the magic
-                        // band if all three corners land there, the same
-                        // narrow false-positive window the decoder accepts).
-                        if (d0ok || d1ok || d2ok)
-                            g_Core.TriActions[tri] = TriAction_Drop;
-                        continue;
-                    }
-                    bool complete = false;
-                    if (tri + 1 < triCount && g_Core.TriActions[tri + 1] == TriAction_Geometry)
-                    {
-                        const unsigned int b0 = src.VtxOffset + indices[src.IdxOffset + tri * 3 + 3];
-                        const unsigned int b1 = src.VtxOffset + indices[src.IdxOffset + tri * 3 + 4];
-                        const unsigned int b2 = src.VtxOffset + indices[src.IdxOffset + tri * 3 + 5];
-                        bool tailDecoded = false;
-                        if (ImSlugAdapterDecodeVertex(verts[b0].uv.x, verts[b0].uv.y, &e0) &&
-                            ImSlugAdapterDecodeVertex(verts[b1].uv.x, verts[b1].uv.y, &e1) &&
-                            ImSlugAdapterDecodeVertex(verts[b2].uv.x, verts[b2].uv.y, &e2))
-                            tailDecoded = true;
-                        const unsigned int m = ImSlugMin(ImSlugMin(a0, a1), a2);
-                        const bool pattern = (a0 == m && a1 == m + 1 && a2 == m + 2);
-                        const bool tailPattern = tailDecoded && (b0 == m && b1 == m + 2 && b2 == m + 3) &&
-                                                 (e0.Slab == d0.Slab && e1.Slab == d0.Slab && e2.Slab == d0.Slab);
-                        complete = pattern && tailPattern;
-                        if (!complete && b0 == m && b1 == m + 2 && b2 == m + 3)
-                        {
-                            // This quad's tail half cannot complete the glyph:
-                            // drop it too, or its Slug UVs would be drawn as
-                            // geometry (the head is dropped just below).
-                            g_Core.TriActions[tri + 1] = TriAction_Drop;
-                        }
-                    }
-                    if (complete)
-                    {
-                        g_Core.TriActions[tri] = TriAction_Glyph;
-                        g_Core.TriActions[tri + 1] = TriAction_GlyphTail;
-                        tri++;
-                    }
-                    else
-                    {
-                        // Half a glyph (e.g. a command boundary mid-glyph) or a lone
-                        // Slug-looking triangle: drawable through neither path, so
-                        // it is dropped.
-                        g_Core.TriActions[tri] = TriAction_Drop;
-                    }
-                }
-
-                // Emit geometry ranges and text runs in order.
-                for (int tri = 0; tri < triCount;)
-                {
-                    const uint8_t action = g_Core.TriActions[tri];
-                    if (action == TriAction_Geometry)
-                    {
-                        if (!state.CloseRun(src))
-                            return;
-                        int end = tri;
-                        while (end < triCount && g_Core.TriActions[end] == TriAction_Geometry)
-                            end++;
-                        if (!state.FlushGeometry(src, tri, end - tri))
-                            return;
-                        tri = end;
-                        continue;
-                    }
-                    if (action == TriAction_Drop)
-                    {
-                        if (!state.CloseRun(src))
-                            return;
-                        tri++;
-                        continue;
-                    }
-
-                    // TriAction_Glyph: both triangles; the tail is consumed here.
-                    bool restart = false;
-                    const bool emitted = EmitGlyph(state, verts, src.VtxOffset, indices + src.IdxOffset, tri, &restart);
-                    if (!emitted && restart)
-                    {
-                        if (!state.CloseRun(src))
-                            return;
-                        bool restartAgain = false;
-                        EmitGlyph(state, verts, src.VtxOffset, indices + src.IdxOffset, tri, &restartAgain);
-                    }
-                    tri += 2;
-                }
-                if (!state.CloseRun(src))
+                if (!ProcessTriangleRange(verts, indices, src.VtxOffset, src.IdxOffset, triCount, state, true))
                     return;
             }
 
@@ -1308,4 +1464,81 @@ namespace ImSlug
                 PreprocessDrawList(list);
         CommitBatches();
     }
+
+    // Context-free extraction used by engine renderers that consume
+    // dear-imgui-rs snapshots instead of live ImDrawData. Reads the glyph slab
+    // registry and the config only; never mutates the draw list, batches or the
+    // per-frame instance arena.
+    bool ExtractDrawCommandImpl(const imslug_draw_vert* verts, uint32_t vertCount, const uint16_t* indices,
+                                uint32_t idxCount, uint32_t vtxOffset, uint32_t idxOffset, uint32_t elemCount,
+                                float clipMinX, float clipMinY, float clipMaxX, float clipMaxY,
+                                imslug_extracted_op* outOps, uint32_t opCap, uint32_t* outOpCount,
+                                imslug_glyph_instance* outInstances, uint32_t instanceCap, uint32_t* outInstanceCount)
+    {
+        if (outOpCount == nullptr || outInstanceCount == nullptr)
+            return false;
+        *outOpCount = 0;
+        *outInstanceCount = 0;
+
+        if (verts == nullptr || indices == nullptr || !g_Core.Initialized)
+            return false;
+        if (elemCount == 0 || (elemCount % 3u) != 0u)
+            return false;
+        if ((uint64_t)idxOffset + (uint64_t)elemCount > (uint64_t)idxCount)
+            return false;
+        if (vtxOffset > vertCount)
+            return false;
+
+        const int triCount = (int)(elemCount / 3u);
+        for (uint32_t i = 0; i < elemCount; ++i)
+        {
+            const uint32_t index = (uint32_t)indices[idxOffset + i];
+            if ((uint64_t)vtxOffset + (uint64_t)index >= (uint64_t)vertCount)
+                return false;
+        }
+
+        const ImDrawVert* imguiVerts = reinterpret_cast<const ImDrawVert*>(verts);
+        const ImDrawIdx* imguiIndices = reinterpret_cast<const ImDrawIdx*>(indices);
+
+        CountSink countSink;
+        if (!ProcessTriangleRange(imguiVerts, imguiIndices, vtxOffset, idxOffset, triCount, countSink, false))
+            return false;
+        *outOpCount = countSink.OpCount;
+        *outInstanceCount = countSink.InstanceCount;
+
+        if (outOps == nullptr || outInstances == nullptr || opCap < countSink.OpCount ||
+            instanceCap < countSink.InstanceCount)
+            return false;
+
+        ExtractSink sink;
+        sink.Ops = outOps;
+        sink.OpCap = opCap;
+        sink.OpCount = 0;
+        sink.Instances = outInstances;
+        sink.InstanceCap = instanceCap;
+        sink.InstanceCount = 0;
+        sink.SrcMinX = clipMinX;
+        sink.SrcMinY = clipMinY;
+        sink.SrcMaxX = clipMaxX;
+        sink.SrcMaxY = clipMaxY;
+        sink.BatchOpen = false;
+
+        if (!ProcessTriangleRange(imguiVerts, imguiIndices, vtxOffset, idxOffset, triCount, sink, false))
+            return false;
+        return sink.OpCount == countSink.OpCount && sink.InstanceCount == countSink.InstanceCount;
+    }
 }  // namespace ImSlug
+
+extern "C" int imslug_extract_draw_cmd(const imslug_draw_vert* verts, uint32_t vert_count, const uint16_t* indices,
+                                       uint32_t idx_count, uint32_t vtx_offset, uint32_t idx_offset,
+                                       uint32_t elem_count, float clip_min_x, float clip_min_y, float clip_max_x,
+                                       float clip_max_y, imslug_extracted_op* out_ops, uint32_t op_cap,
+                                       uint32_t* out_op_count, imslug_glyph_instance* out_instances,
+                                       uint32_t instance_cap, uint32_t* out_instance_count)
+{
+    return ImSlug::ExtractDrawCommandImpl(verts, vert_count, indices, idx_count, vtx_offset, idx_offset, elem_count,
+                                          clip_min_x, clip_min_y, clip_max_x, clip_max_y, out_ops, op_cap, out_op_count,
+                                          out_instances, instance_cap, out_instance_count)
+               ? 1
+               : 0;
+}

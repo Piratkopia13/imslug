@@ -16,6 +16,7 @@
 #include "imslug_glyphgen.h"
 #include "imslug_internal.h"
 #include "imslug_packed.h"
+#include "imslug_packer.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -251,4 +252,41 @@ int imslug_core_build_glyph_instances(imslug_core_font* font, uint32_t codepoint
 
     ImSlug::ImSlugBuildGlyphInstance(record, pen_x, pen_y, pixels_per_em, r, g, b, a, AsInstances(out_instances));
     return 1;
+}
+
+int imslug_core_get_pool_dirty_snapshot(const struct imslug_pools* pools, imslug_pool_dirty_snapshot* out_snapshot)
+{
+    if (pools == nullptr || out_snapshot == nullptr)
+        return 0;
+
+    const ImSlug::ImSlugPools* corePools = reinterpret_cast<const ImSlug::ImSlugPools*>(pools);
+    memset(out_snapshot, 0, sizeof(*out_snapshot));
+    out_snapshot->CurveTexels = corePools->Curves.Texels;
+    out_snapshot->CurveWidth = corePools->Curves.Width;
+    out_snapshot->CurveHeight = corePools->Curves.Height;
+    out_snapshot->CurveUsedRows = corePools->Curves.UsedRows;
+    out_snapshot->CurveDirtyRowMin = corePools->Curves.DirtyRowMin;
+    out_snapshot->CurveDirtyRowMax = corePools->Curves.DirtyRowMax;
+
+    out_snapshot->BandTexels = corePools->Bands.Texels;
+    out_snapshot->BandWidth = corePools->Bands.Width;
+    out_snapshot->BandHeight = corePools->Bands.Height;
+    out_snapshot->BandUsedRows = corePools->Bands.UsedRows;
+    out_snapshot->BandDirtyRowMin = corePools->Bands.DirtyRowMin;
+    out_snapshot->BandDirtyRowMax = corePools->Bands.DirtyRowMax;
+
+    out_snapshot->PaintBytes = corePools->Paints.Bytes;
+    out_snapshot->PaintCount = corePools->Paints.Count;
+    out_snapshot->PaintRecordSize = (int)sizeof(ImSlug::ImSlugPaintRecord);
+    out_snapshot->PaintDirtyRecordMin = corePools->Paints.DirtyRecordMin;
+    out_snapshot->PaintDirtyRecordMax = corePools->Paints.DirtyRecordMax;
+    return 1;
+}
+
+void imslug_core_clear_pool_dirty(struct imslug_pools* pools)
+{
+    if (pools == nullptr)
+        return;
+    ImSlug::ImSlugPools* corePools = reinterpret_cast<ImSlug::ImSlugPools*>(pools);
+    ImSlug::ImSlugPoolClearDirtyRows(corePools);
 }

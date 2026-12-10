@@ -13,6 +13,7 @@
 #include "test_util.h"
 
 #include <cstring>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Struct layout (duplicated from tests/test_c_abi.c on purpose: both
@@ -50,6 +51,12 @@ namespace
         int DrawCalls = 0;
         uint32_t LastFirstInstance = 0;
         uint32_t LastInstanceCount = 0;
+        uint32_t ReservedTotal = 0;
+        int BatchCount = 0;
+        float BatchClipMinX[64] = {};
+        float BatchClipMinY[64] = {};
+        float BatchClipMaxX[64] = {};
+        float BatchClipMaxY[64] = {};
         ImSlug::ImSlugGlyphInstance Instances[4096] = {};
     };
 
@@ -67,9 +74,12 @@ namespace
         TEST_CHECK(userData == &g_FakeRenderIO);
         TEST_CHECK(outFirstInstance != nullptr);
         g_FakeRenderIO.ReserveCalls++;
-        *outFirstInstance = 0;
+        TEST_CHECK(g_FakeRenderIO.ReservedTotal + count <= 4096);
+        *outFirstInstance = g_FakeRenderIO.ReservedTotal;
         g_FakeRenderIO.LastInstanceCount = count;
-        return (imslug_glyph_instance*)g_FakeRenderIO.Instances;
+        imslug_glyph_instance* dst = (imslug_glyph_instance*)&g_FakeRenderIO.Instances[g_FakeRenderIO.ReservedTotal];
+        g_FakeRenderIO.ReservedTotal += count;
+        return dst;
     }
 
     void FakeDrawBatch(void* userData, const imslug_batch* batch)
@@ -86,6 +96,14 @@ namespace
         TEST_CHECK(batch->InstanceCount > 0);
         TEST_CHECK(batch->ClipMaxX > batch->ClipMinX);
         TEST_CHECK(batch->ClipMaxY > batch->ClipMinY);
+        if (g_FakeRenderIO.BatchCount < 64)
+        {
+            g_FakeRenderIO.BatchClipMinX[g_FakeRenderIO.BatchCount] = batch->ClipMinX;
+            g_FakeRenderIO.BatchClipMinY[g_FakeRenderIO.BatchCount] = batch->ClipMinY;
+            g_FakeRenderIO.BatchClipMaxX[g_FakeRenderIO.BatchCount] = batch->ClipMaxX;
+            g_FakeRenderIO.BatchClipMaxY[g_FakeRenderIO.BatchCount] = batch->ClipMaxY;
+            g_FakeRenderIO.BatchCount++;
+        }
     }
 }  // namespace
 
@@ -225,6 +243,61 @@ int main()
 
             ImDrawData* drawData = ImGui::GetDrawData();
             TEST_CHECK(drawData != nullptr);
+
+            // Context-free extraction parity: run the extractor on the same
+            // draw lists before the pre-pass rewrites them. The extractor must
+            // produce the same instance stream and batch clip rects as the
+            // pre-pass/CommitBatches/RenderIO path.
+            struct ExtractTotals
+            {
+                std::vector<imslug_extracted_op> Ops;
+                std::vector<imslug_glyph_instance> Instances;
+                uint32_t SlugOps = 0;
+            } extracted;
+            for (ImDrawList* list : drawData->CmdLists)
+            {
+                for (const ImDrawCmd& cmd : list->CmdBuffer)
+                {
+                    if (cmd.UserCallback != nullptr || cmd.ElemCount == 0)
+                        continue;
+                    uint32_t opCount = 0;
+                    uint32_t instanceCount = 0;
+                    const imslug_draw_vert* verts = (const imslug_draw_vert*)list->VtxBuffer.Data;
+                    const uint16_t* indices = (const uint16_t*)list->IdxBuffer.Data;
+                    TEST_CHECK(imslug_extract_draw_cmd(verts, (uint32_t)list->VtxBuffer.Size, indices,
+                                                       (uint32_t)list->IdxBuffer.Size, cmd.VtxOffset, cmd.IdxOffset,
+                                                       cmd.ElemCount, cmd.ClipRect.x, cmd.ClipRect.y, cmd.ClipRect.z,
+                                                       cmd.ClipRect.w, nullptr, 0, &opCount, nullptr, 0,
+                                                       &instanceCount) == 0);
+                    if (opCount == 0 && instanceCount == 0)
+                        continue;
+
+                    const uint32_t opBase = (uint32_t)extracted.Ops.size();
+                    const uint32_t instanceBase = (uint32_t)extracted.Instances.size();
+                    extracted.Ops.resize(opBase + opCount);
+                    extracted.Instances.resize(instanceBase + instanceCount);
+                    TEST_CHECK(imslug_extract_draw_cmd(
+                                   verts, (uint32_t)list->VtxBuffer.Size, indices, (uint32_t)list->IdxBuffer.Size,
+                                   cmd.VtxOffset, cmd.IdxOffset, cmd.ElemCount, cmd.ClipRect.x, cmd.ClipRect.y,
+                                   cmd.ClipRect.z, cmd.ClipRect.w, extracted.Ops.data() + opBase, opCount, &opCount,
+                                   extracted.Instances.data() + instanceBase, instanceCount, &instanceCount) == 1);
+                    for (uint32_t i = 0; i < opCount; ++i)
+                    {
+                        imslug_extracted_op& op = extracted.Ops[opBase + i];
+                        if (op.Kind == IMSLUG_OP_SLUG_BATCH)
+                        {
+                            extracted.SlugOps++;
+                            op.FirstInstance += instanceBase;
+                        }
+                        else
+                        {
+                            TEST_CHECK(op.Kind == IMSLUG_OP_GEOMETRY);
+                            TEST_CHECK(op.ClipMinX == cmd.ClipRect.x && op.ClipMaxY == cmd.ClipRect.w);
+                        }
+                    }
+                }
+            }
+
             imslug_preprocess_draw_data(drawData);
             ImSlug::Statistics prepassStats;
             ImSlug::GetStatistics(&prepassStats);
@@ -233,6 +306,12 @@ int main()
             TEST_CHECK(g_FakeRenderIO.FrameIndexCalls > 0);
             TEST_CHECK(g_FakeRenderIO.ReserveCalls > 0);
             TEST_CHECK(g_FakeRenderIO.DrawCalls == 0);  // the renderer invokes the callbacks
+
+            TEST_CHECK(extracted.SlugOps == prepassStats.LiveBatches);
+            TEST_CHECK((uint32_t)extracted.Instances.size() == prepassStats.Instances);
+            TEST_CHECK(g_FakeRenderIO.ReservedTotal == prepassStats.Instances);
+            TEST_CHECK(std::memcmp(extracted.Instances.data(), g_FakeRenderIO.Instances,
+                                   (size_t)prepassStats.Instances * sizeof(imslug_glyph_instance)) == 0);
 
             // The core installs its own C++ callback; the C entry point is a
             // wrapper, so dispatch by data (the reset command has none).
@@ -243,6 +322,24 @@ int main()
 
             TEST_CHECK(g_FakeRenderIO.DrawCalls > 0);
             TEST_CHECK(g_FakeRenderIO.LastInstanceCount > 0);
+            TEST_CHECK((uint32_t)g_FakeRenderIO.BatchCount == extracted.SlugOps);
+            {
+                uint32_t slugIndex = 0;
+                for (const imslug_extracted_op& op : extracted.Ops)
+                {
+                    if (op.Kind != IMSLUG_OP_SLUG_BATCH)
+                        continue;
+                    TEST_CHECK(slugIndex < (uint32_t)g_FakeRenderIO.BatchCount);
+                    if (slugIndex < (uint32_t)g_FakeRenderIO.BatchCount)
+                    {
+                        TEST_CHECK(op.ClipMinX == g_FakeRenderIO.BatchClipMinX[slugIndex]);
+                        TEST_CHECK(op.ClipMinY == g_FakeRenderIO.BatchClipMinY[slugIndex]);
+                        TEST_CHECK(op.ClipMaxX == g_FakeRenderIO.BatchClipMaxX[slugIndex]);
+                        TEST_CHECK(op.ClipMaxY == g_FakeRenderIO.BatchClipMaxY[slugIndex]);
+                    }
+                    slugIndex++;
+                }
+            }
             TEST_CHECK(imslug_set_render_io(nullptr) == 1);
         }
 
